@@ -1,0 +1,23 @@
+# Build outputs
+build/
+build_*/
+*.o
+*.a
+*.so
+__pycache__/
+
+# Runtime state & logs
+data/
+*.ncx
+*.log
+
+# Binary blobs (keep routing assets checked in)
+*.bin
+!assets/*.bin
+
+# Local configs & editor noise
+nimblechonk.yaml
+config/nimblechonk.yaml
+.vscode/
+.idea/
+*.swp

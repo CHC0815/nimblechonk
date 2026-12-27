@@ -1,0 +1,316 @@
+// main.cpp — Clean NimbleChonk CLI: serve | run | bench | sweep | config
+#include <signal.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "api/http_server.h"
+#include "api/telemetry.h"
+#include "common/base.h"
+#include "common/program_dir.h"
+#include "common/version.h"
+#include "config/yaml_config.h"
+
+using namespace nc;
+
+static std::atomic<bool> g_stop{false};
+static void on_signal(int) { g_stop.store(true); }
+
+struct CliArgs {
+    std::string cmd;
+    std::map<std::string, std::string> kv;
+    bool has(const char* k) const { return kv.find(k) != kv.end(); }
+    std::string str(const char* k, const std::string& def = "") const {
+        auto it = kv.find(k);
+        return it != kv.end() ? it->second : def;
+    }
+    int integer(const char* k, int def) const {
+        auto it = kv.find(k);
+        return it != kv.end() ? std::stoi(it->second) : def;
+    }
+    double num(const char* k, double def) const {
+        auto it = kv.find(k);
+        return it != kv.end() ? std::stod(it->second) : def;
+    }
+    bool flag(const char* k, bool def = false) const {
+        auto it = kv.find(k);
+        if (it == kv.end()) return def;
+        const auto& v = it->second;
+        return v.empty() || v == "1" || v == "on" || v == "true" || v == "yes";
+    }
+};
+
+static CliArgs parse_cli(int argc, char** argv) {
+    CliArgs a;
+    int i = 1;
+    if (i < argc && argv[i][0] != '-') a.cmd = argv[i++];
+    while (i < argc) {
+        std::string arg = argv[i++];
+        if (arg.rfind("--", 0) == 0) {
+            std::string key = arg.substr(2);
+            size_t eq = key.find('=');
+            if (eq != std::string::npos) {
+                a.kv[key.substr(0, eq)] = key.substr(eq + 1);
+            } else if (i < argc && !(argv[i][0] == '-' && argv[i][1] == '-')) {
+                a.kv[key] = argv[i++];
+            } else {
+                a.kv[key] = "on";
+            }
+        }
+    }
+    return a;
+}
+
+static std::string get_exe_dir() {
+    std::wstring w = program_dir();
+    int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string out(need, '\0');
+    if (need > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), out.data(), need, nullptr, nullptr);
+    return out;
+}
+
+static std::string parent_dir(const std::string& d) {
+    size_t cut = d.find_last_of('/');
+    return cut == std::string::npos ? "." : d.substr(0, cut);
+}
+
+static std::string load_effective_config(const CliArgs& a, const std::string& root_d, NimbleConfig& cfg) {
+    std::string src_path;
+    if (a.has("config")) {
+        src_path = expand_yaml_string(a.str("config"));
+        std::string err;
+        if (!load_yaml_config(src_path, cfg, &err)) {
+            die("config error: %s", err.c_str());
+        }
+    } else {
+        src_path = find_default_config(root_d);
+        if (!src_path.empty()) {
+            std::string err;
+            if (!load_yaml_config(src_path, cfg, &err)) {
+                die("config error in %s: %s", src_path.c_str(), err.c_str());
+            }
+        }
+    }
+    apply_cli_overrides(cfg, a.kv);
+    return src_path;
+}
+
+static int cmd_run(const CliArgs& a, const NimbleConfig& cfg, const std::string& exe_d, const std::string& root_d) {
+    Runtime rt;
+    rt.init(cfg, exe_d, root_d, &g_stop);
+
+    SamplerParams sp;
+    sp.temperature = (f32)a.num("temp", 0.6);
+    sp.min_p = (f32)a.num("min-p", 0.005);
+    sp.top_p = (f32)a.num("top-p", 1.0);
+    sp.top_k = a.integer("top-k", 0);
+    sp.seed = (u64)a.integer("seed", 42);
+
+    std::string effort = cfg.model.effort;
+    std::string sys = a.str("system", "");
+    int max_tokens = a.has("max-tokens") ? a.integer("max-tokens", 2048) : 2048;
+    bool show_thinking = a.flag("show-thinking", false);
+
+    std::string prompt = a.str("prompt", "");
+    if (a.has("prompt-file")) {
+        std::vector<char> buf;
+        if (!read_file(a.str("prompt-file"), buf)) die("cannot read %s", a.str("prompt-file").c_str());
+        prompt.assign(buf.begin(), buf.end());
+    }
+
+    std::vector<ChatMessage> msgs;
+    if (!sys.empty()) msgs.push_back({"system", sys});
+
+    auto do_turn = [&](const std::string& user_text) {
+        msgs.push_back({"user", user_text});
+        OutputParser parser(rt.tok);
+        bool in_think = false;
+
+        auto r = rt.run_chat_completion(msgs, effort, "", sp, max_tokens, nullptr, [&](int tid) -> bool {
+            std::vector<OutputParser::Delta> deltas;
+            bool cont = parser.feed(tid, &deltas);
+            for (const auto& d : deltas) {
+                if (d.channel == OutputParser::REASONING) {
+                    if (show_thinking) {
+                        if (!in_think) { fputs("<think>\n", stdout); in_think = true; }
+                        fwrite(d.text.data(), 1, d.text.size(), stdout);
+                        fflush(stdout);
+                    }
+                } else if (d.channel == OutputParser::CONTENT) {
+                    if (in_think) { fputs("\n</think>\n", stdout); in_think = false; }
+                    fwrite(d.text.data(), 1, d.text.size(), stdout);
+                    fflush(stdout);
+                }
+            }
+            return cont;
+        });
+        std::vector<OutputParser::Delta> tail;
+        parser.finish(&tail);
+        for (const auto& d : tail) {
+            if (d.channel == OutputParser::CONTENT) fwrite(d.text.data(), 1, d.text.size(), stdout);
+        }
+        if (in_think) fputs("\n</think>\n", stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+
+        auto parsed = parser.result();
+        rt.radix.record_turn(*rt.eng, msgs, effort, "", parsed.content, parsed.reasoning, parsed.tool_calls, r.hit_eos);
+        ChatMessage am;
+        am.role = "assistant";
+        am.content = parsed.content;
+        am.reasoning = parsed.reasoning;
+        am.tool_calls = parsed.tool_calls;
+        msgs.push_back(std::move(am));
+
+        double gen_tps = r.t_gen > 0 ? r.n_gen / r.t_gen : 0.0;
+        double pre_tps = r.t_prefill > 0 ? (r.n_prompt - r.n_cached) / r.t_prefill : 0.0;
+        fprintf(stderr, "[prompt %d (%d cached, %s) in %.2fs (%.1f tok/s) | gen %d tok in %.2fs = %.2f tok/s | %s]\n",
+                r.n_prompt, r.n_cached, r.cache_mode.c_str(), r.t_prefill, pre_tps, r.n_gen, r.t_gen, gen_tps,
+                Runtime::tier_summary(r.t1, r.t2, r.n_gen).c_str());
+    };
+
+    if (!prompt.empty()) {
+        do_turn(prompt);
+    } else {
+        fprintf(stderr, "NimbleChonk interactive chat ready (/reset to clear, /exit to quit).\n");
+        std::string line;
+        while (!g_stop.load()) {
+            fputs("\n> ", stdout);
+            fflush(stdout);
+            if (!std::getline(std::cin, line)) break;
+            if (line == "/exit" || line == "/quit") break;
+            if (line == "/reset") {
+                msgs.clear();
+                if (!sys.empty()) msgs.push_back({"system", sys});
+                rt.clear_kv_and_ckpts();
+                fprintf(stderr, "[reset]\n");
+                continue;
+            }
+            if (line.empty()) continue;
+            do_turn(line);
+        }
+    }
+    rt.save_usage();
+    return 0;
+}
+
+static int cmd_bench(const CliArgs& a, const NimbleConfig& cfg, const std::string& exe_d, const std::string& root_d) {
+    Runtime rt;
+    rt.init(cfg, exe_d, root_d, &g_stop);
+
+    SamplerParams sp;
+    sp.temperature = (f32)a.num("temp", 0.0);
+    sp.min_p = (f32)a.num("min-p", 0.005);
+    sp.seed = (u64)a.integer("seed", 42);
+
+    int tokens = a.integer("tokens", 256);
+    int repeat = a.integer("repeat", 2);
+    std::string prompt = a.str("prompt",
+        "Write a fast, clean C++20 implementation of a lock-free single-producer single-consumer ring buffer "
+        "with cache-line padding, proper acquire/release memory ordering, batch push/pop, and unit tests.");
+    if (a.has("prompt-file")) {
+        std::vector<char> buf;
+        if (!read_file(a.str("prompt-file"), buf)) die("cannot read %s", a.str("prompt-file").c_str());
+        prompt.assign(buf.begin(), buf.end());
+    }
+
+    std::vector<ChatMessage> msgs = {{"user", prompt}};
+    std::vector<int> ids = build_prompt(rt.tok, msgs, cfg.model.effort);
+
+    for (int r = 0; r < repeat && !g_stop.load(); ++r) {
+        auto res = rt.run_completion(ids, sp, tokens, false, [](int) { return true; });
+        double gen_tps = res.t_gen > 0 ? res.n_gen / res.t_gen : 0.0;
+        double pre_tps = res.t_prefill > 0 ? res.n_prompt / res.t_prefill : 0.0;
+        fprintf(stderr, "pass %d/%d: prompt %d tok in %.2fs (%.1f tok/s) | gen %d tok in %.2fs = %.2f tok/s | %s\n",
+                r + 1, repeat, res.n_prompt, res.t_prefill, pre_tps, res.n_gen, res.t_gen, gen_tps,
+                Runtime::tier_summary(res.t1, res.t2, res.n_gen).c_str());
+    }
+    rt.save_usage();
+    return 0;
+}
+
+static int cmd_sweep(const CliArgs& a, const NimbleConfig& cfg, const std::string& exe_d, const std::string& root_d) {
+    Runtime rt;
+    rt.init(cfg, exe_d, root_d, &g_stop);
+
+    const int tokens = a.integer("tokens", 192);
+    SamplerParams sp;
+    sp.temperature = (f32)a.num("temp", 0.0);
+    sp.min_p = (f32)a.num("min-p", 0.005);
+    sp.seed = (u64)a.integer("seed", 42);
+
+    struct Case { const char* name; const char* prompt; };
+    const Case cases[] = {
+        {"code", "Write a clean C++20 lock-free SPSC ring buffer with cache-line padding and acquire/release atomics."},
+        {"prose", "Explain how Linux io_uring eliminates syscall overhead for random NVMe reads in three crisp paragraphs."},
+        {"reasoning", "Prove by induction that the sum of the first n odd positive integers equals n squared."},
+    };
+
+    printf("%-12s %8s %8s %10s %10s\n", "CASE", "PROMPT", "GEN", "PRE_TPS", "DEC_TPS");
+    for (const auto& tc : cases) {
+        if (g_stop.load()) break;
+        std::vector<ChatMessage> msgs = {{"user", tc.prompt}};
+        std::vector<int> ids = build_prompt(rt.tok, msgs, cfg.model.effort);
+        auto res = rt.run_completion(ids, sp, tokens, false, [](int) { return true; });
+        double pre_tps = res.t_prefill > 0 ? res.n_prompt / res.t_prefill : 0.0;
+        double dec_tps = res.t_gen > 0 ? res.n_gen / res.t_gen : 0.0;
+        printf("%-12s %8d %8d %10.1f %10.2f\n", tc.name, res.n_prompt, res.n_gen, pre_tps, dec_tps);
+    }
+    rt.save_usage();
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+    pin_start_dir(true);
+
+    CliArgs a = parse_cli(argc, argv);
+    if (a.cmd.empty() && a.has("version")) {
+        printf("nimblechonk %s\n", build_version().c_str());
+        return 0;
+    }
+
+    std::string exe_d = get_exe_dir();
+    std::string root_d = parent_dir(exe_d);
+    NimbleConfig cfg;
+    std::string cfg_src = load_effective_config(a, root_d, cfg);
+
+    if (a.cmd == "config") {
+        fputs(dump_yaml_config(cfg, cfg_src.empty() ? "built-in defaults" : cfg_src).c_str(), stdout);
+        return 0;
+    }
+    if (a.cmd == "serve") {
+        Runtime rt;
+        rt.init(cfg, exe_d, root_d, &g_stop);
+        return run_http_server(rt, cfg, root_d, g_stop);
+    }
+    if (a.cmd == "run") return cmd_run(a, cfg, exe_d, root_d);
+    if (a.cmd == "bench") return cmd_bench(a, cfg, exe_d, root_d);
+    if (a.cmd == "sweep") return cmd_sweep(a, cfg, exe_d, root_d);
+
+    fprintf(stderr,
+            "NimbleChonk (%s) — Native Linux MoE Engine (core/ + handling/)\n"
+            "Usage:\n"
+            "  nimblechonk serve  [--config FILE] [--ckpt DIR] [--host 127.0.0.1] [--port 4001]\n"
+            "  nimblechonk run    [--config FILE] [--ckpt DIR] [--prompt TEXT] [--effort low|high|max] [--show-thinking]\n"
+            "  nimblechonk bench  [--config FILE] [--ckpt DIR] [--tokens N] [--repeat R]\n"
+            "  nimblechonk sweep  [--config FILE] [--ckpt DIR] [--tokens N]\n"
+            "  nimblechonk config [--config FILE] [overrides...]\n"
+            "Common overrides:\n"
+            "  --ram-gb G (24.0)  --ram-reserve-hard-gib G (3.0)  --ram-reserve-soft-gib G (4.0)\n"
+            "  --vram-gb G (0=auto)  --vram-reserve-hard-mb M (300)  --vram-reserve-soft-mb M (512)\n"
+            "  --cpu-hard-cap-pct P (90)  --cpu-soft-cap-pct P (80)  --rt-io-thread on|off\n"
+            "  --disk-spillover on|off  --disk-cache-dir DIR  --disk-cache-max-gb G (8.0)  --disk-min-tokens N (1024)\n"
+            "  --ctx N (262144)   --expfile auto|off|PATH  --expfile2 auto|off|PATH  --no-lock\n"
+            "  --dflash PATH|off  --dflash-quant q4|fp8|bf16  --dflash-k N (4)  --dflash-block N (4)\n"
+            "  --dflash-tap M (0..3)  --dflash-miss-gate X (2.5)  --dflash-no-selector\n",
+            build_version().c_str());
+    return 1;
+}

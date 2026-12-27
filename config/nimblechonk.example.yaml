@@ -1,0 +1,93 @@
+# NimbleChonk Default Configuration
+# Copy to ~/.config/nimblechonk/config.yaml (install.sh does this automatically if absent)
+# Every setting below can be overridden on the command line (e.g. --ram-gb 16 --port 4002).
+
+model:
+  checkpoint: "/home/hamb/models/heretic-mxfp4"
+  name: "mistral-5-nano-heretic-mxfp4"
+  effort: "low"              # low | high | max
+
+memory:
+  ram_limit_gib: 24.0          # Hard ceiling on expert RAM arena (default 24 GiB)
+  ram_reserve_hard_gib: 3.0    # HARD floor: always keep >= 3.0 GiB MemAvailable free for OS/desktop
+  ram_reserve_soft_gib: 4.0    # SOFT target: spill/evict RAM Radix checkpoints when MemAvailable < 4.0 GiB
+  vram_reserve_hard_mb: 300.0  # HARD NVML floor (EngineOptions::vram_floor): >= 300 MiB free on GPU
+  vram_reserve_soft_mb: 512.0  # SOFT reserve (EngineOptions::vram_reserve & vram_headroom)
+  vram_gb: 0.0                 # 0 = auto-fill remaining VRAM; >0 = explicit cap
+  max_ctx: 262144              # Context window (up to 1048576)
+  kv_fp8: true
+  iq_fp8: true
+  kv_grow: true
+  lock_memory: true
+
+core:
+  pack12: true                 # 12-bit lossless BF16 dense packing
+  fuse_db: true
+  head2: true                  # Two-pass certified output head
+  draft_head: true             # Certified 2-bit speculative output head
+  ffn1: true                   # Single-launch sparse-column FFN
+  ffn_cols: true
+  graphs: true                 # Host-gated CUDA graphs
+  bell: true                   # Doorbell overlap
+  bell_limit_us: 4000
+  threads: 0                   # 0 = auto physical cores capped by cpu_hard_cap_pct
+  cpu_hard_cap_pct: 90         # Hard cap as % of physical cores (90% of 12C = 10 physical cores max)
+  cpu_soft_cap_pct: 80         # Soft cap as % of physical cores when /proc/loadavg is elevated
+  thread_placement: true
+  emb_cache: 32768
+  mix0_cache: 1024
+  ingest_min_tokens: 150
+  ingest_keep_ram_gb: 3.0
+
+platform:
+  rt_io_thread: false          # Optional best-effort SCHED_FIFO (prio 10) on bounded io_uring CQE reaper only
+
+tiering:
+  half_life_tokens: 50.0
+  lookahead: 6
+  lookahead_min_loads: 5.0
+  rebalance_moves: 2
+  rebalance_moves_starved: 4
+  rebalance_starved_loads: 20.0
+  promote_margin: 10.0
+  demote: "ssd"              # ssd | ram
+  place_by: "conv"           # conv | uses
+  evict_by: "use"            # use | heat
+  ram_classes: 16
+  miss_split: 16
+  warm: true
+  topics: "auto"             # auto | off | PATH
+  topics_any_ident: true     # Allow base routing topics on abliterated/fine-tuned checkpoints
+  route_map: "auto"          # auto | off | PATH
+  expfile: "auto"            # auto | off | PATH
+  expfile2: "auto"           # auto | off | PATH
+  usage_path: "data/usage.bin"
+  kernel_cache: "data/kernel-cache"
+
+dflash2:
+  enabled: false             # Flip true once live calibration/sweep picks optimal params
+  model_dir: "/home/hamb/models/dflash2-nano"
+  quant: "q4"                # q4 | fp8 | bf16
+  verify_k: 4                # 2..8 tokens verified per target pass
+  draft_block: 4             # 4 | 8 | 16
+  tap_mode: 0                # 0..3
+  miss_gate: 2.5             # Auto-bypass when rolling SSD misses/tok > miss_gate (0 = off)
+  use_selector: true
+  selector_top_k: 32
+
+radix:
+  enabled: true
+  msg_continue: true
+  max_checkpoints: 8           # ~30.2 MB host RAM per GDP mixer-state checkpoint
+  min_checkpoint_tokens: 64
+  checkpoint_stride: 128
+  disk_spillover: true         # Tier 3.5 NVMe session spillover (O_DIRECT + CRC) across repo/conv resets
+  disk_cache_dir: "data/radix-cache"
+  disk_cache_max_gb: 8.0
+  disk_min_tokens: 1024
+
+server:
+  host: "127.0.0.1"
+  port: 4001
+  default_max_tokens: 8192
+  web_dir: "handling/web"

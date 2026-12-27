@@ -1,0 +1,2125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>NimbleChonk · Console</title>
+<link rel="preload" href="/fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face {
+  font-family: "Geist";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/geist-latin-wght.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/geist-mono-latin-wght.woff2") format("woff2");
+}
+
+:root {
+  --bg: #090b0f;
+  --surface: #0d1117;
+  --surface-2: #111620;
+  --raised: #171e2a;
+  --line: #1c212b;
+  --line-soft: #141922;
+  --fg: #ecf0f4;
+  --fg-2: #9ba7b4;
+  --fg-3: #687584;
+
+  --orange: #ff7000;
+  --orange-soft: rgba(255, 112, 0, 0.14);
+  --orange-line: rgba(255, 112, 0, 0.42);
+  --amber: #ffab4d;
+  --cyan: #38bdf8;
+  --cyan-soft: rgba(56, 189, 248, 0.14);
+  --cyan-line: rgba(56, 189, 248, 0.38);
+  --slate: #263040;
+  --slate-hi: #3b4656;
+  --ok: #84cc16;
+  --ok-soft: rgba(132, 204, 22, 0.14);
+  --err: #f43f5e;
+  --warn: #eab308;
+
+  --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --gut: 32px;
+  --head-h: 58px;
+  --foot-h: 34px;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 400 13.5px/1.45 var(--font-sans);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; }
+:focus-visible { outline: 1px solid var(--orange); outline-offset: 2px; }
+[hidden] { display: none !important; }
+.mono, .num, td, th { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.grow { flex: 1; }
+.dim { color: var(--fg-3); }
+.muted { color: var(--fg-2); }
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--raised); border: 2px solid var(--bg); border-radius: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+* { scrollbar-width: thin; scrollbar-color: var(--raised) transparent; }
+
+/* ---- Header ---- */
+.top {
+  flex: none;
+  height: var(--head-h);
+  padding: 0 var(--gut);
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  background: rgba(9, 11, 15, 0.92);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--line-soft);
+  z-index: 30;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  user-select: none;
+}
+.brand svg { width: 28px; height: 28px; display: block; }
+.wordmark {
+  font: 700 19px/1 var(--font-sans);
+  letter-spacing: -0.035em;
+  color: var(--fg);
+}
+.wordmark em { font-style: normal; color: var(--orange); }
+.vsep { width: 1px; height: 20px; background: var(--line); flex: none; }
+
+.model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  height: 30px;
+  padding: 0 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font: 500 12.5px/1 var(--font-mono);
+  color: var(--fg-2);
+  white-space: nowrap;
+  max-width: 44vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg-3);
+  flex: none;
+  transition: background 0.2s, box-shadow 0.2s;
+}
+.status-dot[data-s="ready"] {
+  background: var(--ok);
+  box-shadow: 0 0 8px rgba(132, 204, 22, 0.55);
+}
+.status-dot[data-s="prefilling"] {
+  background: var(--cyan);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.75);
+  animation: pulse 1s ease-in-out infinite;
+}
+.status-dot[data-s="generating"] {
+  background: var(--orange);
+  box-shadow: 0 0 10px rgba(255, 112, 0, 0.8);
+  animation: pulse 0.9s ease-in-out infinite;
+}
+.status-dot[data-s="offline"] {
+  background: var(--err);
+  box-shadow: 0 0 8px rgba(244, 63, 94, 0.5);
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.88); }
+}
+.model-pill .m-name { color: var(--fg); font-weight: 500; }
+.model-pill .m-sep { color: var(--slate-hi); }
+.model-pill .m-state { color: var(--fg-2); text-transform: capitalize; }
+.model-pill .m-state[data-s="generating"] { color: var(--orange); }
+.model-pill .m-state[data-s="prefilling"] { color: var(--cyan); }
+.model-pill .m-state[data-s="ready"] { color: var(--ok); }
+.model-pill .m-state[data-s="offline"] { color: var(--err); }
+
+.nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.nav-btn {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 7px;
+  font: 500 13.5px/1 var(--font-sans);
+  color: var(--fg-3);
+  transition: color 0.15s, background 0.15s;
+}
+.nav-btn:hover { color: var(--fg); background: var(--surface); }
+.nav-btn[aria-current="page"] {
+  color: var(--fg);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.port-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font: 500 11.5px/1 var(--font-mono);
+  color: var(--fg-2);
+}
+
+/* ---- Main Views ---- */
+.view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1920px;
+  margin: 0 auto;
+  padding: 0 var(--gut);
+}
+
+/* ---- Console Hero (3 Columns) ---- */
+.hero {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(360px, 34%);
+  column-gap: clamp(30px, 3.2vw, 68px);
+  padding: clamp(18px, 2.4vh, 32px) 0 clamp(16px, 2vh, 26px);
+  border-bottom: 1px solid var(--line-soft);
+}
+.hcol {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.klabel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: 500 11px/1 var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--fg-2);
+}
+.klabel .kmeta {
+  font: 400 11.5px/1 var(--font-mono);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--fg-3);
+}
+.klabel .kmeta.live-on { color: var(--orange); }
+.klabel .kmeta.pre-on { color: var(--cyan); }
+
+.hero-fig {
+  margin-top: 12px;
+  font: 500 clamp(44px, min(6.2vh, 4.4vw), 82px)/0.95 var(--font-mono);
+  letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.hero-fig .unit {
+  font: 400 14px/1 var(--font-mono);
+  letter-spacing: 0;
+  color: var(--fg-3);
+}
+.hero-fig.decode-col { color: var(--fg); }
+.hero-fig.decode-col.active { color: var(--orange); }
+.hero-fig.prefill-col { color: var(--fg); }
+.hero-fig.prefill-col.active { color: var(--cyan); }
+
+.hero-sub {
+  margin-top: 10px;
+  font: 400 12.5px/1.3 var(--font-sans);
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hero-sub b { font-family: var(--font-mono); font-weight: 500; color: var(--fg-2); }
+
+.spark-wrap {
+  position: relative;
+  margin-top: 16px;
+  flex: 1;
+  min-height: 112px;
+  max-height: 185px;
+  display: flex;
+  flex-direction: column;
+}
+.spark-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+/* ---- Expert Strata Matrix (NO honeycomb!) ---- */
+.exp-legend {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font: 400 11.5px/1 var(--font-mono);
+  color: var(--fg-2);
+}
+.leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.leg-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+}
+.heat-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--fg-3);
+  font-size: 11px;
+}
+.heat-grad {
+  width: 48px;
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #1b2432 0%, #2b6f94 35%, #ff7000 72%, #ffd29d 100%);
+  border: 1px solid rgba(255,255,255,0.06);
+}
+.strata-wrap {
+  position: relative;
+  margin-top: 11px;
+  padding: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  flex: 1;
+  min-height: 144px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.strata-grid {
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 2.5px;
+  width: 100%;
+}
+.sc {
+  height: clamp(5px, 0.72vh, 8px);
+  border-radius: 2px;
+  background: #171e29;
+  transition: transform 0.1s ease, background-color 0.25s ease, box-shadow 0.25s ease;
+  cursor: crosshair;
+}
+.sc:hover {
+  transform: scale(1.45);
+  z-index: 5;
+  outline: 1px solid rgba(255,255,255,0.75);
+}
+.strata-axes {
+  margin-top: 6px;
+  display: flex;
+  justify-content: space-between;
+  font: 400 10px/1 var(--font-mono);
+  color: var(--fg-3);
+}
+
+#tooltip {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: rgba(13, 17, 23, 0.96);
+  border: 1px solid var(--line);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+  font: 400 11.5px/1.45 var(--font-mono);
+  color: var(--fg);
+  white-space: nowrap;
+  backdrop-filter: blur(8px);
+}
+#tooltip .tt-dim { color: var(--fg-3); }
+#tooltip .tt-v { color: var(--orange); }
+#tooltip .tt-r { color: var(--cyan); }
+
+/* ---- Bottom Tabbed Panel ---- */
+.panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  height: 42px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.tab-list {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  height: 100%;
+}
+.tab-btn {
+  position: relative;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font: 500 13px/1 var(--font-sans);
+  color: var(--fg-3);
+  transition: color 0.15s;
+}
+.tab-btn:hover { color: var(--fg); }
+.tab-btn[aria-selected="true"] { color: var(--fg); }
+.tab-btn[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--orange);
+  border-radius: 2px 2px 0 0;
+}
+.tab-badge {
+  font: 400 11px/1 var(--font-mono);
+  color: var(--fg-3);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 16px 0;
+}
+.pane {
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* ---- Requests Tab (4-column Basalt-inspired layout) ---- */
+.req-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(200px, 0.95fr) minmax(190px, 0.72fr) minmax(190px, 0.72fr);
+  gap: 26px;
+  height: 100%;
+  min-height: 0;
+}
+.sub-sec {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.sec-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font: 500 10.5px/1 var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--fg-3);
+}
+.q-pill {
+  font: 500 10.5px/1 var(--font-mono);
+  letter-spacing: 0;
+  text-transform: none;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--fg-2);
+  background: var(--surface);
+}
+.q-pill.busy {
+  border-color: var(--orange-line);
+  color: var(--orange);
+  background: var(--orange-soft);
+}
+
+.tbl-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--surface);
+}
+table.dt {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+table.dt th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  padding: 8px 10px;
+  text-align: right;
+  font: 500 10.5px/1 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+table.dt th:first-child, table.dt td:first-child,
+table.dt th.l, table.dt td.l { text-align: left; }
+table.dt td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  text-align: right;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+table.dt tr:last-child td { border-bottom: 0; }
+table.dt tbody tr:hover td { background: rgba(255,255,255,0.02); color: var(--fg); }
+.empty-row {
+  text-align: center !important;
+  color: var(--fg-3) !important;
+  padding: 28px 12px !important;
+  font-family: var(--font-sans) !important;
+}
+
+.cmode {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font: 500 10.5px/1.15 var(--font-mono);
+  border: 1px solid var(--line);
+  color: var(--fg-2);
+  background: var(--surface-2);
+}
+.cmode.msg-continue { color: var(--ok); border-color: rgba(132, 204, 22, 0.35); background: var(--ok-soft); }
+.cmode.exact-prefix { color: var(--cyan); border-color: var(--cyan-line); background: var(--cyan-soft); }
+.cmode.radix-rewind { color: var(--orange); border-color: var(--orange-line); background: var(--orange-soft); }
+.cmode.nvme-radix { color: var(--amber); border-color: rgba(255, 171, 77, 0.45); background: rgba(255, 171, 77, 0.14); }
+.cmode.cold-reset { color: var(--fg-3); border-color: var(--line); background: transparent; }
+
+/* Stacked Tokens Per Request Bar Chart */
+.tok-chart-box {
+  flex: 1;
+  min-height: 120px;
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  padding: 14px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.bar-row {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  gap: 5px;
+  min-height: 80px;
+}
+.bcol {
+  flex: 1;
+  min-width: 8px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 1px;
+  cursor: pointer;
+}
+.bseg {
+  width: 100%;
+  min-height: 0;
+  border-radius: 1.5px;
+  transition: opacity 0.15s;
+}
+.bcol:hover .bseg { opacity: 0.85; filter: brightness(1.15); }
+.bseg.gen { background: var(--orange); }
+.bseg.inp { background: var(--cyan); }
+.bseg.cac { background: var(--slate-hi); }
+.bar-legend {
+  margin-top: 10px;
+  display: flex;
+  gap: 11px;
+  font: 400 10.5px/1 var(--font-mono);
+  color: var(--fg-3);
+}
+.bar-legend i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 1.5px;
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+
+/* Key-value stat lists */
+.kv-card {
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  padding: 10px 12px;
+}
+.kv-card + .sec-h { margin-top: 14px; }
+.kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4.5px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.03);
+  font-size: 12px;
+}
+.kv:last-child { border-bottom: 0; }
+.kv .k { color: var(--fg-3); white-space: nowrap; }
+.kv .v { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--fg); white-space: nowrap; }
+.kv .v.o { color: var(--orange); }
+.kv .v.c { color: var(--cyan); }
+.kv .v.g { color: var(--ok); }
+
+/* ---- Radix Cache Tab ---- */
+.cache-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(260px, 0.65fr);
+  gap: 24px;
+}
+.ctx-track-card {
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+.ctx-track {
+  position: relative;
+  height: 14px;
+  border-radius: 7px;
+  background: #141a24;
+  border: 1px solid var(--line);
+  margin: 12px 0 8px;
+  overflow: visible;
+}
+.ctx-fill {
+  height: 100%;
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--cyan), var(--orange));
+  transition: width 0.35s ease;
+}
+.ctx-mark {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 3px;
+  margin-left: -1.5px;
+  border-radius: 2px;
+  background: #fff;
+  box-shadow: 0 0 8px var(--orange);
+}
+.mode-explain {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.mode-item {
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.mode-item p { margin: 5px 0 0; line-height: 1.4; color: var(--fg-3); }
+
+/* ---- Hardware Tab ---- */
+.hw-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+}
+.hw-card {
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+.hw-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 10px;
+}
+.hw-title h3 {
+  margin: 0;
+  font: 600 13.5px/1.2 var(--font-sans);
+  color: var(--fg);
+}
+.hw-title span {
+  font: 400 11.5px/1 var(--font-mono);
+  color: var(--fg-3);
+}
+.alloc-bar {
+  display: flex;
+  height: 12px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #141a24;
+  border: 1px solid var(--line);
+  margin: 10px 0 12px;
+}
+.alloc-seg { height: 100%; transition: width 0.35s ease; }
+.alloc-seg.dense { background: #64748b; }
+.alloc-seg.slab { background: var(--orange); }
+.alloc-seg.kv { background: var(--cyan); }
+.alloc-seg.ram { background: var(--cyan); }
+.alloc-seg.free { background: transparent; }
+
+/* ---- Logs Tab ---- */
+.logs-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  overflow: hidden;
+}
+.logs-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  font: 400 11.5px/1 var(--font-mono);
+  color: var(--fg-3);
+}
+.logs-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 14px;
+  font: 400 12px/1.55 var(--font-mono);
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.log-line { padding: 1px 0; }
+.log-line.hi { color: var(--fg); }
+.log-line.warn { color: var(--warn); }
+.sm-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font: 500 11px/1 var(--font-mono);
+  color: var(--fg-2);
+}
+.sm-btn:hover { color: var(--fg); border-color: var(--slate-hi); }
+
+/* ---- Footer Strip ---- */
+.foot {
+  flex: none;
+  height: var(--foot-h);
+  padding: 0 var(--gut);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--bg);
+  font: 400 11.5px/1 var(--font-mono);
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.foot-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.foot-left .brand-tag { color: var(--orange); font-weight: 500; }
+.foot-right { flex: none; color: var(--fg-2); }
+
+/* ---- Chat View ---- */
+.chat-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  max-width: 980px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 14px 0 12px;
+}
+.chat-controls {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin-bottom: 12px;
+  font: 400 12px/1 var(--font-mono);
+  color: var(--fg-2);
+}
+.ctrl-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ctrl-group label { color: var(--fg-3); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+.ctrl-group select, .ctrl-group input[type="number"] {
+  height: 26px;
+  padding: 0 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--fg);
+  font: 400 12px/1 var(--font-mono);
+}
+.ctrl-group input[type="number"] { width: 72px; }
+.btn-accent {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--orange-line);
+  background: var(--orange-soft);
+  color: var(--orange);
+  font: 500 12px/1 var(--font-sans);
+}
+.btn-accent:hover { background: rgba(255, 112, 0, 0.22); }
+.btn-quiet {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font: 500 12px/1 var(--font-sans);
+}
+.btn-quiet:hover { color: var(--fg); border-color: var(--slate-hi); }
+
+.chat-msgs {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 4px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.chat-empty {
+  margin: auto;
+  text-align: center;
+  color: var(--fg-3);
+  max-width: 420px;
+}
+.chat-empty h2 {
+  margin: 0 0 6px;
+  font: 600 18px/1.2 var(--font-sans);
+  color: var(--fg);
+}
+.msg {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: 88%;
+}
+.msg.user { align-self: flex-end; }
+.msg.assistant { align-self: flex-start; width: 100%; max-width: 96%; }
+.msg-role {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 11px/1 var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--fg-3);
+}
+.msg.user .msg-role { justify-content: flex-end; }
+.msg-badge {
+  font: 400 11px/1 var(--font-mono);
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--fg-2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.msg-bubble {
+  padding: 11px 14px;
+  border-radius: 10px;
+  line-height: 1.58;
+  font-size: 13.5px;
+  word-wrap: break-word;
+}
+.msg.user .msg-bubble {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--fg);
+  white-space: pre-wrap;
+}
+.msg.assistant .msg-bubble {
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  color: var(--fg);
+}
+.think-box {
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #0b0e14;
+  overflow: hidden;
+}
+.think-box summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font: 500 11.5px/1 var(--font-mono);
+  color: var(--cyan);
+  user-select: none;
+  list-style: none;
+}
+.think-box summary::-webkit-details-marker { display: none; }
+.think-box summary::before { content: "▸ "; color: var(--fg-3); }
+.think-box[open] summary::before { content: "▾ "; }
+.think-body {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--line-soft);
+  font: 400 12px/1.55 var(--font-mono);
+  color: var(--fg-2);
+  white-space: pre-wrap;
+}
+.md p { margin: 0 0 8px; }
+.md p:last-child { margin-bottom: 0; }
+.md code {
+  font: 400 12.2px/1.4 var(--font-mono);
+  background: #141a24;
+  border: 1px solid var(--line);
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: #e2e8f0;
+}
+.code-block {
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #07090d;
+  overflow: hidden;
+}
+.code-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 10px;
+  background: #0f141d;
+  border-bottom: 1px solid var(--line-soft);
+  font: 400 11px/1 var(--font-mono);
+  color: var(--fg-3);
+}
+.code-block pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font: 400 12px/1.5 var(--font-mono);
+  color: #dce4ee;
+}
+.code-block pre code { background: none; border: 0; padding: 0; }
+
+.composer {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.composer:focus-within { border-color: var(--orange-line); }
+.composer textarea {
+  flex: 1;
+  min-height: 40px;
+  max-height: 160px;
+  resize: none;
+  background: none;
+  border: 0;
+  outline: 0;
+  color: var(--fg);
+  font: 400 13.5px/1.45 var(--font-sans);
+  padding: 6px 4px;
+}
+.composer textarea::placeholder { color: var(--fg-3); }
+.send-btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 7px;
+  background: var(--orange);
+  color: #090b0f;
+  font: 600 13px/1 var(--font-sans);
+  flex: none;
+}
+.send-btn:hover { filter: brightness(1.08); }
+.send-btn.stop {
+  background: var(--err);
+  color: #fff;
+}
+
+@media (max-width: 1180px) {
+  body { overflow-y: auto; }
+  .hero { grid-template-columns: 1fr 1fr; row-gap: 20px; }
+  .hcol.exp-col { grid-column: 1 / -1; }
+  .req-grid { grid-template-columns: 1fr 1fr; }
+  .hw-grid { grid-template-columns: 1fr; }
+  .cache-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  :root { --gut: 16px; }
+  .hero { grid-template-columns: 1fr; }
+  .req-grid { grid-template-columns: 1fr; }
+  .model-pill { display: none; }
+}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <!-- Custom NemoChonk layered chonk-wave fin mark (no honeycomb) -->
+    <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <rect x="1" y="1" width="30" height="30" rx="8" fill="#10151e" stroke="#222a38" stroke-width="1"/>
+      <path d="M5.5 21.5C8.5 16.5 13 13 19 13C22.4 13 24.8 14.2 26.5 16C24.8 17.8 22.4 19 19 19C13 19 8.5 22.5 5.5 21.5Z" fill="#38bdf8" fill-opacity="0.28"/>
+      <path d="M6.5 18.5C9.4 13.8 13.8 10.5 19.8 10.5C22.9 10.5 25.1 11.7 26.5 13.6C25.1 15.5 22.9 16.8 19.8 16.8C13.8 16.8 9.4 20 6.5 18.5Z" fill="#ff7000"/>
+      <path d="M14 10.9C15.5 12.2 16 14.3 15.2 16.8" stroke="#090b0f" stroke-width="2.1" stroke-linecap="round"/>
+      <path d="M20.2 10.6C21.3 12 21.6 14.1 20.9 16.6" stroke="#fff3e6" stroke-width="1.8" stroke-linecap="round" opacity="0.9"/>
+      <circle cx="23.7" cy="13.2" r="1.15" fill="#090b0f"/>
+      <path d="M7 23.2H25" stroke="#38bdf8" stroke-width="1.6" stroke-linecap="round" opacity="0.75"/>
+      <path d="M10.5 26H21.5" stroke="#ff7000" stroke-width="1.4" stroke-linecap="round" opacity="0.6"/>
+    </svg>
+    <span class="wordmark">Nimble<em>Chonk</em></span>
+  </div>
+  <span class="vsep"></span>
+  <div class="model-pill" id="model-pill">
+    <span class="status-dot" id="hdr-dot" data-s="ready"></span>
+    <span class="m-name" id="hdr-model">mistral-5-nano-heretic-mxfp4</span>
+    <span class="m-sep">·</span>
+    <span>MXFP4</span>
+    <span class="m-sep">·</span>
+    <span class="m-state" id="hdr-state" data-s="ready">Ready</span>
+  </div>
+  <span class="grow"></span>
+  <nav class="nav" aria-label="Primary">
+    <button class="nav-btn" id="nav-console" aria-current="page">Console</button>
+    <button class="nav-btn" id="nav-chat">Chat</button>
+  </nav>
+  <span class="port-pill" id="hdr-port">:4001</span>
+</header>
+
+<!-- CONSOLE VIEW -->
+<main class="view" id="view-console">
+  <section class="hero">
+    <!-- Col 1: DECODE -->
+    <div class="hcol">
+      <div class="klabel">
+        <span>Decode</span>
+        <span class="kmeta" id="dec-tag">idle</span>
+      </div>
+      <div class="hero-fig decode-col" id="dec-fig">
+        <span id="dec-val">—</span>
+        <span class="unit">tok/s</span>
+      </div>
+      <div class="hero-sub" id="dec-sub">awaiting first request · best <b>—</b></div>
+      <div class="spark-wrap">
+        <svg class="spark-svg" id="dec-chart" viewBox="0 0 420 130" preserveAspectRatio="none"></svg>
+      </div>
+    </div>
+
+    <!-- Col 2: PREFILL -->
+    <div class="hcol">
+      <div class="klabel">
+        <span>Prefill</span>
+        <span class="kmeta" id="pre-tag">last prompt</span>
+      </div>
+      <div class="hero-fig prefill-col" id="pre-fig">
+        <span id="pre-val">—</span>
+        <span class="unit">tok/s</span>
+      </div>
+      <div class="hero-sub" id="pre-sub">no prompts yet · best <b>—</b></div>
+      <div class="spark-wrap">
+        <svg class="spark-svg" id="pre-chart" viewBox="0 0 420 130" preserveAspectRatio="none"></svg>
+      </div>
+    </div>
+
+    <!-- Col 3: EXPERTS (NemoChonk 28×16 Strata Matrix) -->
+    <div class="hcol exp-col">
+      <div class="klabel">
+        <span>Experts</span>
+        <span class="kmeta" id="exp-total">14,336 routed</span>
+      </div>
+      <div class="exp-legend">
+        <span class="leg-item"><span class="leg-dot" style="background:var(--orange)"></span>VRAM <span id="leg-vram">—</span></span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--cyan)"></span>RAM <span id="leg-ram">—</span></span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--slate)"></span>SSD <span id="leg-ssd">—</span></span>
+        <span class="heat-bar">Heat <span class="heat-grad"></span></span>
+      </div>
+      <div class="strata-wrap">
+        <div class="strata-grid" id="strata-grid"></div>
+        <div class="strata-axes">
+          <span>L0 · E0</span>
+          <span>28 MoE layers × 16 strata (32 exp/cell)</span>
+          <span>L27 · E511</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Bottom Tabbed Panel -->
+  <section class="panel">
+    <nav class="tabs" aria-label="Details">
+      <div class="tab-list" role="tablist">
+        <button class="tab-btn" role="tab" data-tab="requests" aria-selected="true">Requests <span class="tab-badge" id="tb-req">0</span></button>
+        <button class="tab-btn" role="tab" data-tab="cache" aria-selected="false">Radix Cache <span class="tab-badge" id="tb-ckpt">0</span></button>
+        <button class="tab-btn" role="tab" data-tab="hardware" aria-selected="false">Hardware</button>
+        <button class="tab-btn" role="tab" data-tab="logs" aria-selected="false">Logs</button>
+      </div>
+    </nav>
+
+    <div class="panel-body">
+      <!-- TAB 1: REQUESTS -->
+      <div class="pane" id="pane-requests" role="tabpanel">
+        <div class="req-grid">
+          <div class="sub-sec">
+            <div class="sec-h">
+              <span>Recent Requests</span>
+              <span class="q-pill" id="queue-pill">queue idle</span>
+            </div>
+            <div class="tbl-wrap">
+              <table class="dt">
+                <thead>
+                  <tr>
+                    <th class="l">Time</th>
+                    <th class="l">ID</th>
+                    <th class="l">Cache</th>
+                    <th>Prompt</th>
+                    <th>Output</th>
+                    <th>Rate</th>
+                    <th>Duration</th>
+                  </tr>
+                </thead>
+                <tbody id="req-tbody">
+                  <tr><td colspan="7" class="empty-row">No requests completed yet</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="sub-sec">
+            <div class="sec-h"><span>Tokens Per Request</span><span class="dim">last 12</span></div>
+            <div class="tok-chart-box">
+              <div class="bar-row" id="tok-bars"></div>
+              <div class="bar-legend">
+                <span><i style="background:var(--slate-hi)"></i>Cached</span>
+                <span><i style="background:var(--cyan)"></i>Prompt</span>
+                <span><i style="background:var(--orange)"></i>Output</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-sec">
+            <div class="sec-h"><span>Last Request</span></div>
+            <div class="kv-card" id="kv-last">
+              <div class="kv"><span class="k">Decode</span><span class="v">—</span></div>
+              <div class="kv"><span class="k">Prefill</span><span class="v">—</span></div>
+              <div class="kv"><span class="k">Cached</span><span class="v">—</span></div>
+              <div class="kv"><span class="k">Mode</span><span class="v">—</span></div>
+            </div>
+            <div class="sec-h"><span>Best Since Start</span></div>
+            <div class="kv-card" id="kv-best">
+              <div class="kv"><span class="k">Decode peak</span><span class="v o">—</span></div>
+              <div class="kv"><span class="k">Prefill peak</span><span class="v c">—</span></div>
+            </div>
+          </div>
+
+          <div class="sub-sec">
+            <div class="sec-h"><span>Totals</span></div>
+            <div class="kv-card" id="kv-totals">
+              <div class="kv"><span class="k">Requests served</span><span class="v">0</span></div>
+              <div class="kv"><span class="k">Tokens written</span><span class="v o">0</span></div>
+              <div class="kv"><span class="k">Prompt tokens</span><span class="v">0</span></div>
+              <div class="kv"><span class="k">Reused from cache</span><span class="v c">0</span></div>
+              <div class="kv"><span class="k">Cache hit %</span><span class="v g">0.0%</span></div>
+              <div class="kv"><span class="k">Avg decode</span><span class="v">—</span></div>
+              <div class="kv"><span class="k">Uptime</span><span class="v">0s</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: RADIX CACHE -->
+      <div class="pane" id="pane-cache" role="tabpanel" hidden>
+        <div class="cache-layout">
+          <div>
+            <div class="ctx-track-card">
+              <div class="sec-h" style="margin-bottom:4px">
+                <span>Live KV Context Window</span>
+                <span class="mono" style="color:var(--fg)" id="cache-pos-txt">0 / 262,144 tok</span>
+              </div>
+              <div class="ctx-track">
+                <div class="ctx-fill" id="ctx-fill" style="width:0%"></div>
+                <div id="ctx-marks"></div>
+              </div>
+              <div class="dim" style="font-size:11.5px;display:flex;justify-content:space-between">
+                <span>0</span>
+                <span>Last cache mode: <b class="mono" style="color:var(--fg)" id="cache-last-mode">—</b></span>
+                <span id="cache-max-lbl">262k</span>
+              </div>
+            </div>
+
+            <div class="sec-h"><span>Active GDP Linear-RNN State Checkpoints (max 8)</span></div>
+            <div class="tbl-wrap" style="max-height:240px">
+              <table class="dt">
+                <thead>
+                  <tr>
+                    <th class="l">Label</th>
+                    <th>Token Pos</th>
+                    <th>Hits</th>
+                    <th>State Size</th>
+                  </tr>
+                </thead>
+                <tbody id="ckpt-tbody">
+                  <tr><td colspan="4" class="empty-row">No checkpoints captured yet (triggers at ≥64 tokens)</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="mode-explain">
+            <div class="sec-h" style="margin-bottom:2px"><span>4-Tier Cache Resolution</span></div>
+            <div class="mode-item">
+              <span class="cmode msg-continue">msg-continue</span>
+              <p>Skips full prompt re-tokenization and keeps live GPU KV + GDP mixer state untouched after clean EOS (handles stripped reasoning).</p>
+            </div>
+            <div class="mode-item">
+              <span class="cmode exact-prefix">exact-prefix</span>
+              <p>Token-level exact prefix match against live engine state; appends only new suffix tokens.</p>
+            </div>
+            <div class="mode-item">
+              <span class="cmode radix-rewind">radix-rewind</span>
+              <p>Rewinds KV cache &amp; restores deepest ~32 MB GDP state checkpoint in RAM on edits, retries, or branching turns.</p>
+            </div>
+            <div class="mode-item">
+              <span class="cmode nvme-radix">nvme-radix</span>
+              <p>Tier 3.5 O_DIRECT + CRC session restore from NVMe spillover cache across repo switches (<span class="mono" id="cache-disk-txt">0 entries · 0 MB · 0 hits</span>).</p>
+            </div>
+            <div class="mode-item">
+              <span class="cmode cold-reset">cold-reset</span>
+              <p>Full state reset and fresh layer-major prompt prefill when no live prefix or checkpoint matches.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: HARDWARE -->
+      <div class="pane" id="pane-hardware" role="tabpanel" hidden>
+        <div class="hw-grid">
+          <div class="hw-card">
+            <div class="hw-title">
+              <h3 id="hw-gpu-name">NVIDIA GPU</h3>
+              <span id="hw-vram-tot">— GiB</span>
+            </div>
+            <div class="alloc-bar">
+              <div class="alloc-seg dense" id="bar-dense" style="width:0%"></div>
+              <div class="alloc-seg slab" id="bar-slab" style="width:0%"></div>
+              <div class="alloc-seg kv" id="bar-kv" style="width:0%"></div>
+            </div>
+            <div class="kv"><span class="k">Dense weights</span><span class="v" id="hw-dense">—</span></div>
+            <div class="kv"><span class="k">Expert slab (VRAM)</span><span class="v o" id="hw-slab">—</span></div>
+            <div class="kv"><span class="k">KV cache committed</span><span class="v c" id="hw-kv">—</span></div>
+            <div class="kv"><span class="k">VRAM free</span><span class="v g" id="hw-vfree">—</span></div>
+            <div class="kv"><span class="k">VRAM guardrails (hard / soft)</span><span class="v" id="hw-vguard">—</span></div>
+            <div class="kv"><span class="k">VRAM expert slots</span><span class="v" id="hw-vslots">—</span></div>
+          </div>
+
+          <div class="hw-card">
+            <div class="hw-title">
+              <h3>CPU &amp; RAM Arena</h3>
+              <span id="hw-cpu-kern">—</span>
+            </div>
+            <div class="alloc-bar">
+              <div class="alloc-seg ram" id="bar-ram-share" style="width:0%"></div>
+            </div>
+            <div class="kv"><span class="k">Physical cores</span><span class="v" id="hw-threads">—</span></div>
+            <div class="kv"><span class="k">RAM arena size</span><span class="v c" id="hw-ram-gb">—</span></div>
+            <div class="kv"><span class="k">RAM guardrails (hard / soft)</span><span class="v" id="hw-rguard">—</span></div>
+            <div class="kv"><span class="k">RAM expert slots</span><span class="v" id="hw-rslots">—</span></div>
+            <div class="kv"><span class="k">SSD fallback experts</span><span class="v" id="hw-sslots">—</span></div>
+            <div class="kv"><span class="k">Total routed experts</span><span class="v" id="hw-nexp">—</span></div>
+          </div>
+
+          <div class="hw-card">
+            <div class="hw-title">
+              <h3>NVMe Tier Hits &amp; I/O</h3>
+              <span>io_uring · O_DIRECT</span>
+            </div>
+            <div class="kv"><span class="k">VRAM hits</span><span class="v o" id="hw-vhits">0</span></div>
+            <div class="kv"><span class="k">RAM hits</span><span class="v c" id="hw-rhits">0</span></div>
+            <div class="kv"><span class="k">SSD misses</span><span class="v" id="hw-misses">0</span></div>
+            <div class="kv"><span class="k">Promotions / Evictions</span><span class="v" id="hw-pe">0 / 0</span></div>
+            <div class="kv"><span class="k">Prefetch ready / inflight</span><span class="v" id="hw-pf">0 / 0</span></div>
+            <div class="kv"><span class="k">Compact experts2.ncx</span><span class="v" id="hw-xf2">—</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: LOGS -->
+      <div class="pane" id="pane-logs" role="tabpanel" hidden>
+        <div class="logs-pane">
+          <div class="logs-bar">
+            <span id="log-count">0 lines</span>
+            <button class="sm-btn" id="btn-log-bottom">Jump to latest</button>
+          </div>
+          <div class="logs-scroll" id="logs-scroll"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- CHAT VIEW -->
+<main class="view" id="view-chat" hidden>
+  <div class="chat-shell">
+    <div class="chat-controls">
+      <div class="ctrl-group">
+        <label for="c-effort">Effort</label>
+        <select id="c-effort">
+          <option value="low" selected>low</option>
+          <option value="high">high</option>
+          <option value="max">max</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label for="c-temp">Temp</label>
+        <input id="c-temp" type="number" min="0" max="2" step="0.05" value="0.6">
+      </div>
+      <div class="ctrl-group">
+        <label for="c-max">Max tok</label>
+        <input id="c-max" type="number" min="32" max="32768" step="64" value="2048">
+      </div>
+      <span class="grow"></span>
+      <span class="dim" id="chat-meta">Ready · /v1/chat/completions</span>
+      <button class="btn-quiet" id="btn-new-chat">New Chat</button>
+    </div>
+
+    <div class="chat-msgs" id="chat-msgs">
+      <div class="chat-empty" id="chat-empty">
+        <h2>NimbleChonk Local Chat</h2>
+        <p>Connected directly to NimbleChonk on <span class="mono" id="chat-endpoint">:4001</span> with hybrid radix state caching and live thinking disclosure.</p>
+      </div>
+    </div>
+
+    <div class="composer">
+      <textarea id="chat-input" rows="1" placeholder="Send a message... (Enter to send, Shift+Enter for newline)"></textarea>
+      <button class="send-btn" id="btn-send">Send</button>
+    </div>
+  </div>
+</main>
+
+<!-- FOOTER STRIP -->
+<footer class="foot">
+  <div class="foot-left">
+    <span id="foot-ts">00:00:00</span>
+    <span class="brand-tag">nimblechonk</span>
+    <span id="foot-summary">ready · waiting for traffic</span>
+  </div>
+  <div class="foot-right" id="foot-totals">0 requests · 0 cached · 0 generated</div>
+</footer>
+
+<div id="tooltip" hidden></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    view: "console",
+    tab: "requests",
+    metrics: null,
+    pollTimer: null,
+    lastLogLen: 0,
+    autoScrollLogs: true,
+    strataCells: [],
+    strataBuilt: false,
+    chatHistory: [],
+    chatAbort: null,
+    streaming: false
+  };
+
+  function fmtInt(n) {
+    if (n == null || !isFinite(n)) return "—";
+    return Math.round(n).toLocaleString("en-US");
+  }
+  function fmtNum(n, d = 1) {
+    if (n == null || !isFinite(n) || n <= 0) return "—";
+    return n.toFixed(d);
+  }
+  function fmtUptime(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${sec}s`;
+    return `${sec}s`;
+  }
+  function escHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+  function shortMode(m) {
+    if (m === "msg-continue") return "msg-cont";
+    if (m === "exact-prefix") return "exact";
+    if (m === "radix-rewind") return "radix";
+    if (m === "nvme-radix") return "nvme";
+    if (m === "cold-reset") return "cold";
+    return m || "—";
+  }
+
+  // ---- Navigation & Tabs ----
+  function switchView(v) {
+    state.view = v;
+    $("view-console").hidden = v !== "console";
+    $("view-chat").hidden = v !== "chat";
+    $("nav-console").setAttribute("aria-current", v === "console" ? "page" : "false");
+    $("nav-chat").setAttribute("aria-current", v === "chat" ? "page" : "false");
+    if (v === "chat") $("chat-input").focus();
+  }
+  $("nav-console").addEventListener("click", () => switchView("console"));
+  $("nav-chat").addEventListener("click", () => switchView("chat"));
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const t = btn.dataset.tab;
+      state.tab = t;
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.setAttribute("aria-selected", b === btn ? "true" : "false");
+      });
+      ["requests", "cache", "hardware", "logs"].forEach((k) => {
+        $("pane-" + k).hidden = k !== t;
+      });
+      if (t === "logs") scrollLogsBottom();
+    });
+  });
+
+  function scrollLogsBottom() {
+    const el = $("logs-scroll");
+    el.scrollTop = el.scrollHeight;
+  }
+  $("btn-log-bottom").addEventListener("click", () => {
+    state.autoScrollLogs = true;
+    scrollLogsBottom();
+  });
+  $("logs-scroll").addEventListener("scroll", (e) => {
+    const el = e.target;
+    state.autoScrollLogs = (el.scrollHeight - el.scrollTop - el.clientHeight) < 36;
+  });
+
+  // ---- Sparkline SVG Renderer ----
+  function renderSpark(svgId, values, color, gradId) {
+    const svg = $(svgId);
+    const W = 420, H = 130, padL = 2, padR = 6, padT = 12, padB = 18;
+    const iw = W - padL - padR, ih = H - padT - padB;
+    const arr = (values || []).filter((x) => isFinite(x) && x > 0);
+
+    if (arr.length === 0) {
+      svg.innerHTML =
+        `<line x1="${padL}" y1="${padT + ih}" x2="${W - padR}" y2="${padT + ih}" stroke="#1c212b" stroke-width="1"/>` +
+        `<line x1="${padL}" y1="${padT + ih * 0.5}" x2="${W - padR}" y2="${padT + ih * 0.5}" stroke="#141922" stroke-dasharray="3 4" stroke-width="1"/>` +
+        `<text x="${W / 2}" y="${padT + ih * 0.5 + 4}" text-anchor="middle" fill="#465261" font-family="Geist Mono, monospace" font-size="11">waiting for samples</text>`;
+      return;
+    }
+
+    const maxV = Math.max(...arr) * 1.12;
+    const minV = 0;
+    const span = Math.max(1e-3, maxV - minV);
+    const pts = arr.map((v, i) => {
+      const x = arr.length === 1 ? padL + iw * 0.5 : padL + (i / (arr.length - 1)) * iw;
+      const y = padT + ih - ((v - minV) / span) * ih;
+      return [x, y, v];
+    });
+
+    const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+    const baseY = padT + ih;
+    const areaD = arr.length === 1
+      ? ""
+      : `${lineD} L${pts[pts.length - 1][0].toFixed(1)},${baseY} L${pts[0][0].toFixed(1)},${baseY} Z`;
+    const last = pts[pts.length - 1];
+    const peak = Math.max(...arr);
+
+    svg.innerHTML =
+      `<defs>
+        <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${color}" stop-opacity="0.28"/>
+          <stop offset="100%" stop-color="${color}" stop-opacity="0.01"/>
+        </linearGradient>
+      </defs>
+      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="#141922" stroke-dasharray="3 4" stroke-width="1"/>
+      <line x1="${padL}" y1="${padT + ih * 0.5}" x2="${W - padR}" y2="${padT + ih * 0.5}" stroke="#141922" stroke-dasharray="3 4" stroke-width="1"/>
+      <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="#1c212b" stroke-width="1"/>
+      ${areaD ? `<path d="${areaD}" fill="url(#${gradId})"/>` : ""}
+      ${arr.length > 1 ? `<path d="${lineD}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>` : ""}
+      <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3.6" fill="${color}" stroke="#090b0f" stroke-width="1.5"/>
+      <text x="${padL + 2}" y="${padT + 10}" fill="#687584" font-family="Geist Mono, monospace" font-size="10">peak ${peak.toFixed(1)}</text>
+      <text x="${W - padR}" y="${H - 3}" text-anchor="end" fill="#4f5c6c" font-family="Geist Mono, monospace" font-size="10">${arr.length} samples</text>`;
+  }
+
+  // ---- Strata Matrix (28 × 16 rounded tiles) ----
+  const tip = $("tooltip");
+  function showTip(e, html) {
+    tip.innerHTML = html;
+    tip.hidden = false;
+    moveTip(e);
+  }
+  function moveTip(e) {
+    if (tip.hidden) return;
+    const pad = 12;
+    let x = e.clientX + pad;
+    let y = e.clientY + pad;
+    const r = tip.getBoundingClientRect();
+    if (x + r.width > window.innerWidth - 8) x = e.clientX - r.width - pad;
+    if (y + r.height > window.innerHeight - 8) y = e.clientY - r.height - pad;
+    tip.style.left = x + "px";
+    tip.style.top = y + "px";
+  }
+  function hideTip() { tip.hidden = true; }
+
+  function ensureStrataGrid(layers, cols, perCell) {
+    const total = layers * cols;
+    if (state.strataBuilt && state.strataCells.length === total) return;
+    const grid = $("strata-grid");
+    grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+    grid.innerHTML = "";
+    state.strataCells = [];
+    const frag = document.createDocumentFragment();
+    for (let l = 0; l < layers; l++) {
+      for (let b = 0; b < cols; b++) {
+        const el = document.createElement("div");
+        el.className = "sc";
+        el.dataset.l = String(l);
+        el.dataset.b = String(b);
+        el.addEventListener("mouseenter", (e) => {
+          const idx = l * cols + b;
+          const st = state.metrics && state.metrics.strata;
+          if (!st) return;
+          const v = st.vram[idx] || 0;
+          const r = st.ram[idx] || 0;
+          const s = Math.max(0, perCell - v - r);
+          const h = st.heat[idx] || 0;
+          const e0 = b * perCell;
+          const e1 = Math.min(st.per_layer - 1, e0 + perCell - 1);
+          showTip(e,
+            `<b>Layer ${l}</b> <span class="tt-dim">· E${e0}–E${e1}</span><br>` +
+            `<span class="tt-v">VRAM ${v}</span> · <span class="tt-r">RAM ${r}</span> · <span class="tt-dim">SSD ${s}</span> · Heat ${h}%`
+          );
+        });
+        el.addEventListener("mousemove", moveTip);
+        el.addEventListener("mouseleave", hideTip);
+        frag.appendChild(el);
+        state.strataCells.push(el);
+      }
+    }
+    grid.appendChild(frag);
+    state.strataBuilt = true;
+  }
+
+  function cellColor(vFrac, rFrac, heatFrac) {
+    // Base blend: SSD (#171f2c), RAM (#2583b8), VRAM (#ff7000)
+    const sFrac = Math.max(0, 1 - vFrac - rFrac);
+    let r = sFrac * 23 + rFrac * 38 + vFrac * 245;
+    let g = sFrac * 31 + rFrac * 145 + vFrac * 108;
+    let b = sFrac * 44 + rFrac * 212 + vFrac * 8;
+    // Heat luminescence lift toward warm amber/coral
+    if (heatFrac > 0.04) {
+      const lift = heatFrac * 0.42;
+      r = Math.min(255, r + (255 - r) * lift);
+      g = Math.min(230, g + (182 - g) * lift * 0.72);
+      b = Math.min(200, b + (92 - b) * lift * 0.3);
+    }
+    return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
+  }
+
+  function renderStrata(strata, tiers) {
+    if (!strata || !strata.layers || !strata.cols) return;
+    ensureStrataGrid(strata.layers, strata.cols, strata.per_cell);
+    const pc = strata.per_cell || 32;
+    const n = strata.layers * strata.cols;
+    for (let i = 0; i < n; i++) {
+      const el = state.strataCells[i];
+      if (!el) continue;
+      const vf = (strata.vram[i] || 0) / pc;
+      const rf = (strata.ram[i] || 0) / pc;
+      const hf = (strata.heat[i] || 0) / 100;
+      el.style.backgroundColor = cellColor(vf, rf, hf);
+      if (hf >= 0.45) {
+        const a = ((hf - 0.35) * 0.75).toFixed(2);
+        el.style.boxShadow = `0 0 ${Math.round(3 + hf * 6)}px rgba(255, 118, 26, ${a})`;
+      } else {
+        el.style.boxShadow = "none";
+      }
+    }
+    const tot = (tiers && tiers.n_managed) || 1;
+    $("exp-total").textContent = `${fmtInt(tot)} routed`;
+    $("leg-vram").textContent = `${(100 * (tiers.vram_slots || 0) / tot).toFixed(1)}%`;
+    $("leg-ram").textContent = `${(100 * (tiers.ram_slots || 0) / tot).toFixed(1)}%`;
+    $("leg-ssd").textContent = `${(100 * (tiers.ssd_slots || 0) / tot).toFixed(1)}%`;
+  }
+
+  // ---- Main Render ----
+  function renderMetrics(m) {
+    state.metrics = m;
+    const st = m.state || "ready";
+
+    // Header
+    $("hdr-dot").dataset.s = st;
+    $("hdr-state").dataset.s = st;
+    $("hdr-state").textContent = st === "ready" ? "Ready" : st === "generating" ? "Generating" : "Prefilling";
+    $("hdr-model").textContent = m.model || "mistral-5-nano-heretic-mxfp4";
+    $("hdr-port").textContent = ":" + (m.port || 4001);
+    $("chat-endpoint").textContent = ":" + (m.port || 4001);
+
+    // Decode Hero
+    const isGen = st === "generating";
+    const decRate = isGen && m.live.decode_tps > 0 ? m.live.decode_tps : m.last.decode_tps;
+    $("dec-val").textContent = decRate > 0 ? decRate.toFixed(1) : "—";
+    $("dec-fig").classList.toggle("active", isGen);
+    $("dec-tag").textContent = isGen ? `live · ${m.live.gen_tokens} tok` : "idle";
+    $("dec-tag").className = "kmeta" + (isGen ? " live-on" : "");
+    const bestD = m.best.decode_tps > 0 ? `${m.best.decode_tps.toFixed(1)} tok/s` : "—";
+    $("dec-sub").innerHTML = isGen
+      ? `streaming <b>${fmtInt(m.live.gen_tokens)}</b> tok in <b>${m.live.gen_s.toFixed(1)}s</b> · best <b>${bestD}</b>`
+      : `last <b>${fmtInt(m.last.gen_tokens)}</b> tok · best <b>${bestD}</b>`;
+    const decSeries = m.decode_hist.slice();
+    if (isGen && m.live.decode_tps > 0) decSeries.push(m.live.decode_tps);
+    renderSpark("dec-chart", decSeries, "#ff7000", "grad-dec");
+
+    // Prefill Hero
+    const isPre = st === "prefilling";
+    $("pre-val").textContent = m.last.prefill_tps > 0 ? m.last.prefill_tps.toFixed(0) : "—";
+    $("pre-fig").classList.toggle("active", isPre);
+    $("pre-tag").textContent = isPre ? "reading prompt..." : (m.last.cache_mode ? shortMode(m.last.cache_mode) : "last prompt");
+    $("pre-tag").className = "kmeta" + (isPre ? " pre-on" : "");
+    const cachedPct = m.last.prompt_tokens > 0 ? (100 * m.last.cached_tokens / m.last.prompt_tokens).toFixed(0) : "0";
+    $("pre-sub").innerHTML = m.last.prompt_tokens > 0
+      ? `<b>${fmtInt(m.last.prompt_tokens)}</b> tok in <b>${m.last.prefill_s.toFixed(2)}s</b> · <b>${cachedPct}%</b> cached (${escHtml(shortMode(m.last.cache_mode))})`
+      : `no prompts yet · best <b>${m.best.prefill_tps > 0 ? m.best.prefill_tps.toFixed(0) + " tok/s" : "—"}</b>`;
+    renderSpark("pre-chart", m.prefill_hist, "#38bdf8", "grad-pre");
+
+    // Strata Matrix
+    renderStrata(m.strata, m.tiers);
+
+    // Tab badges
+    $("tb-req").textContent = String(m.totals.requests || 0);
+    $("tb-ckpt").textContent = String((m.cache && m.cache.checkpoints && m.cache.checkpoints.length) || 0);
+
+    // Queue pill
+    const qp = $("queue-pill");
+    if (m.queued > 0) {
+      qp.textContent = `${m.queued} queued`;
+      qp.className = "q-pill busy";
+    } else if (st !== "ready") {
+      qp.textContent = m.active_req_id || st;
+      qp.className = "q-pill busy";
+    } else {
+      qp.textContent = "queue idle";
+      qp.className = "q-pill";
+    }
+
+    // Requests Table
+    const reqs = m.requests || [];
+    const tbody = $("req-tbody");
+    if (reqs.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-row">No requests completed yet</td></tr>`;
+    } else {
+      tbody.innerHTML = reqs.map((r) => {
+        const cPct = r.prompt_tok > 0 ? Math.round(100 * r.cached_tok / r.prompt_tok) : 0;
+        const rate = r.decode_tps > 0 ? `${r.decode_tps.toFixed(1)}` : "—";
+        return `<tr>
+          <td class="l dim">${escHtml(r.time)}</td>
+          <td class="l" style="color:var(--fg)">${escHtml(r.id.replace("chatcmpl-", "c-").replace("cmpl-", "r-"))}</td>
+          <td class="l"><span class="cmode ${escHtml(r.cache_mode)}">${escHtml(shortMode(r.cache_mode))}</span></td>
+          <td>${fmtInt(r.prompt_tok)}<span class="dim"> (${cPct}%)</span></td>
+          <td style="color:var(--orange)">${fmtInt(r.gen_tok)}</td>
+          <td>${rate}</td>
+          <td class="dim">${r.duration_s.toFixed(2)}s</td>
+        </tr>`;
+      }).join("");
+    }
+
+    // Tokens Per Request Stacked Bar Chart (last 12, oldest left -> newest right)
+    const barsEl = $("tok-bars");
+    const last12 = reqs.slice(0, 12).reverse();
+    if (last12.length === 0) {
+      barsEl.innerHTML = `<div class="dim" style="margin:auto;font-size:11.5px;font-family:var(--font-mono)">no data</div>`;
+    } else {
+      const maxTot = Math.max(1, ...last12.map((r) => r.prompt_tok + r.gen_tok));
+      barsEl.innerHTML = last12.map((r) => {
+        const cac = r.cached_tok;
+        const inp = Math.max(0, r.prompt_tok - r.cached_tok);
+        const gen = r.gen_tok;
+        const hGen = (100 * gen / maxTot).toFixed(1);
+        const hInp = (100 * inp / maxTot).toFixed(1);
+        const hCac = (100 * cac / maxTot).toFixed(1);
+        const title = `${r.id} · cached ${cac} · new ${inp} · out ${gen} (${r.decode_tps.toFixed(1)} tok/s)`;
+        return `<div class="bcol" title="${escHtml(title)}">
+          ${gen > 0 ? `<div class="bseg gen" style="height:${hGen}%"></div>` : ""}
+          ${inp > 0 ? `<div class="bseg inp" style="height:${hInp}%"></div>` : ""}
+          ${cac > 0 ? `<div class="bseg cac" style="height:${hCac}%"></div>` : ""}
+        </div>`;
+      }).join("");
+    }
+
+    // Last & Best & Totals KV cards
+    $("kv-last").innerHTML = `
+      <div class="kv"><span class="k">Decode</span><span class="v o">${m.last.decode_tps > 0 ? m.last.decode_tps.toFixed(1) + " tok/s" : "—"}</span></div>
+      <div class="kv"><span class="k">Prefill</span><span class="v c">${m.last.prefill_tps > 0 ? m.last.prefill_tps.toFixed(0) + " tok/s" : "—"}</span></div>
+      <div class="kv"><span class="k">Cached</span><span class="v">${fmtInt(m.last.cached_tokens)} / ${fmtInt(m.last.prompt_tokens)}</span></div>
+      <div class="kv"><span class="k">Mode</span><span class="v"><span class="cmode ${escHtml(m.last.cache_mode)}">${escHtml(shortMode(m.last.cache_mode))}</span></span></div>`;
+
+    $("kv-best").innerHTML = `
+      <div class="kv"><span class="k">Decode peak</span><span class="v o">${m.best.decode_tps > 0 ? m.best.decode_tps.toFixed(1) + " tok/s" : "—"}</span></div>
+      <div class="kv"><span class="k">Prefill peak</span><span class="v c">${m.best.prefill_tps > 0 ? m.best.prefill_tps.toFixed(0) + " tok/s" : "—"}</span></div>`;
+
+    $("kv-totals").innerHTML = `
+      <div class="kv"><span class="k">Requests served</span><span class="v">${fmtInt(m.totals.requests)}</span></div>
+      <div class="kv"><span class="k">Tokens written</span><span class="v o">${fmtInt(m.totals.gen_tokens)}</span></div>
+      <div class="kv"><span class="k">Prompt tokens</span><span class="v">${fmtInt(m.totals.prompt_tokens)}</span></div>
+      <div class="kv"><span class="k">Reused from cache</span><span class="v c">${fmtInt(m.totals.cached_tokens)}</span></div>
+      <div class="kv"><span class="k">Cache hit %</span><span class="v g">${m.totals.cache_hit_pct.toFixed(1)}%</span></div>
+      <div class="kv"><span class="k">Avg decode</span><span class="v">${m.totals.avg_decode_tps > 0 ? m.totals.avg_decode_tps.toFixed(1) + " tok/s" : "—"}</span></div>
+      <div class="kv"><span class="k">Uptime</span><span class="v">${fmtUptime(m.uptime_s)}</span></div>`;
+
+    // Radix Cache Tab
+    const c = m.cache || { live_tokens: 0, max_ctx: 262144, checkpoints: [] };
+    const ctxPct = Math.min(100, (100 * c.live_tokens) / Math.max(1, c.max_ctx));
+    $("cache-pos-txt").textContent = `${fmtInt(c.live_tokens)} / ${fmtInt(c.max_ctx)} tok`;
+    $("cache-max-lbl").textContent = `${Math.round(c.max_ctx / 1024)}k`;
+    $("cache-last-mode").textContent = c.last_mode || "—";
+    if ($("cache-disk-txt")) {
+      $("cache-disk-txt").textContent = `${fmtInt(c.disk_entries || 0)} entries · ${(c.disk_used_mb || 0).toFixed(1)} MB / ${(c.disk_max_gb || 8).toFixed(1)} GB · ${fmtInt(c.disk_hits || 0)} hits`;
+    }
+    $("ctx-fill").style.width = `${ctxPct.toFixed(2)}%`;
+    $("ctx-marks").innerHTML = (c.checkpoints || []).map((ck) => {
+      const left = Math.min(99.5, (100 * ck.pos) / Math.max(1, c.max_ctx));
+      return `<div class="ctx-mark" style="left:${left.toFixed(2)}%" title="${escHtml(ck.label)} @ ${ck.pos} tok (${ck.hits} hits)"></div>`;
+    }).join("");
+
+    const ctb = $("ckpt-tbody");
+    if (!c.checkpoints || c.checkpoints.length === 0) {
+      ctb.innerHTML = `<tr><td colspan="4" class="empty-row">No checkpoints captured yet (triggers at ≥64 tokens)</td></tr>`;
+    } else {
+      ctb.innerHTML = c.checkpoints.map((ck) => `<tr>
+        <td class="l" style="color:var(--orange)">${escHtml(ck.label)}</td>
+        <td>${fmtInt(ck.pos)}</td>
+        <td>${fmtInt(ck.hits)}</td>
+        <td class="dim">${ck.mb.toFixed(1)} MB</td>
+      </tr>`).join("");
+    }
+
+    // Hardware Tab
+    const t = m.tiers;
+    $("hw-gpu-name").textContent = m.device || "NVIDIA GPU";
+    $("hw-vram-tot").textContent = `${t.vram_total_gb.toFixed(2)} GiB`;
+    const vt = Math.max(1e-3, t.vram_total_gb);
+    $("bar-dense").style.width = `${(100 * t.vram_dense_gb / vt).toFixed(1)}%`;
+    $("bar-slab").style.width = `${(100 * t.vram_slab_gb / vt).toFixed(1)}%`;
+    $("bar-kv").style.width = `${(100 * t.kv_gb / vt).toFixed(1)}%`;
+    $("hw-dense").textContent = `${t.vram_dense_gb.toFixed(2)} GiB`;
+    $("hw-slab").textContent = `${t.vram_slab_gb.toFixed(2)} GiB`;
+    $("hw-kv").textContent = `${(t.kv_gb * 1024).toFixed(1)} MiB`;
+    $("hw-vfree").textContent = `${t.vram_free_gb.toFixed(2)} GiB`;
+    $("hw-vslots").textContent = fmtInt(t.vram_slots);
+
+    const g = m.guardrails || null;
+    if ($("hw-vguard")) {
+      $("hw-vguard").textContent = g ? `${g.vram_hard_mb.toFixed(0)} MiB / ${g.vram_soft_mb.toFixed(0)} MiB` : "—";
+    }
+    $("hw-cpu-kern").textContent = t.cpu_kernel || "—";
+    $("bar-ram-share").style.width = `${(100 * (t.ram_slots || 0) / Math.max(1, t.n_managed)).toFixed(1)}%`;
+    if (g && g.phys_cores_total > 0) {
+      const pct = Math.round(100 * g.phys_cores_used / g.phys_cores_total);
+      $("hw-threads").textContent = `${g.phys_cores_used} / ${g.phys_cores_total} physical cores (${pct}%)`;
+    } else {
+      $("hw-threads").textContent = String(t.cpu_threads || 0);
+    }
+    $("hw-ram-gb").textContent = `${t.ram_arena_gb.toFixed(2)} GiB`;
+    if ($("hw-rguard")) {
+      $("hw-rguard").textContent = g ? `${g.ram_hard_gib.toFixed(1)} / ${g.ram_soft_gib.toFixed(1)} GiB (avail ${g.ram_avail_gib.toFixed(1)})` : "—";
+    }
+    $("hw-rslots").textContent = fmtInt(t.ram_slots);
+    $("hw-sslots").textContent = fmtInt(t.ssd_slots);
+    $("hw-nexp").textContent = fmtInt(t.n_managed);
+
+    $("hw-vhits").textContent = fmtInt(t.vram_hits);
+    $("hw-rhits").textContent = fmtInt(t.ram_hits);
+    $("hw-misses").textContent = fmtInt(t.misses);
+    $("hw-pe").textContent = `${fmtInt(t.promotions)} / ${fmtInt(t.evictions)}`;
+    $("hw-pf").textContent = `${fmtInt(t.pf_used_ready)} / ${fmtInt(t.pf_used_inflight)}`;
+    $("hw-xf2").textContent = t.expfile2_active ? "active" : (t.expfile_active ? "v1 only" : "off");
+
+    // Logs Tab
+    const logs = m.logs || [];
+    $("log-count").textContent = `${logs.length} lines`;
+    if (logs.length !== state.lastLogLen || (logs.length > 0 && $("logs-scroll").textContent === "")) {
+      state.lastLogLen = logs.length;
+      const sc = $("logs-scroll");
+      sc.innerHTML = logs.map((ln) => {
+        const cls = /warning|error|fail/i.test(ln) ? "log-line warn" : (/\[chatcmpl|\[cmpl/.test(ln) ? "log-line hi" : "log-line");
+        return `<div class="${cls}">${escHtml(ln)}</div>`;
+      }).join("");
+      if (state.autoScrollLogs) scrollLogsBottom();
+    }
+
+    // Footer Strip
+    const now = new Date();
+    $("foot-ts").textContent = now.toTimeString().slice(0, 8);
+    if (reqs.length > 0) {
+      const lr = reqs[0];
+      $("foot-summary").textContent = `${lr.id} · ${lr.cache_mode} · ${fmtInt(lr.prompt_tok)}p (${fmtInt(lr.cached_tok)} cached) · ${fmtInt(lr.gen_tok)}g @ ${lr.decode_tps.toFixed(1)} tok/s`;
+    } else if (st !== "ready") {
+      $("foot-summary").textContent = `${m.active_req_id || st} · ${st}...`;
+    } else {
+      $("foot-summary").textContent = `ready · ${fmtInt(t.vram_slots)} VRAM / ${fmtInt(t.ram_slots)} RAM / ${fmtInt(t.ssd_slots)} SSD`;
+    }
+    $("foot-totals").textContent = `${fmtInt(m.totals.requests)} requests · ${fmtInt(m.totals.cached_tokens)} cached · ${fmtInt(m.totals.gen_tokens)} generated`;
+  }
+
+  async function poll() {
+    let delay = 1200;
+    try {
+      const r = await fetch("/api/metrics", { cache: "no-store" });
+      if (!r.ok) throw new Error("http " + r.status);
+      const data = await r.json();
+      renderMetrics(data);
+      delay = (data.state === "generating" || data.state === "prefilling") ? 350 : 1200;
+    } catch (_) {
+      $("hdr-dot").dataset.s = "offline";
+      $("hdr-state").dataset.s = "offline";
+      $("hdr-state").textContent = "Offline";
+      delay = 2000;
+    }
+    state.pollTimer = setTimeout(poll, delay);
+  }
+
+  // ---- Lightweight Safe Markdown Renderer for Chat ----
+  function renderInline(text) {
+    let s = escHtml(text);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    return s;
+  }
+  function renderMarkdown(raw) {
+    if (!raw) return "";
+    const parts = raw.split(/```/);
+    let html = "";
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        const nl = parts[i].indexOf("\n");
+        let lang = "text", code = parts[i];
+        if (nl !== -1 && nl < 20 && /^[a-zA-Z0-9_+-]*$/.test(parts[i].slice(0, nl).trim())) {
+          lang = parts[i].slice(0, nl).trim() || "text";
+          code = parts[i].slice(nl + 1);
+        }
+        html += `<div class="code-block"><div class="code-hdr"><span>${escHtml(lang)}</span><button class="sm-btn copy-code" type="button">Copy</button></div><pre><code>${escHtml(code)}</code></pre></div>`;
+      } else {
+        const paras = parts[i].split(/\n{2,}/);
+        for (const p of paras) {
+          const trimmed = p.trim();
+          if (!trimmed) continue;
+          html += `<p>${renderInline(trimmed).replace(/\n/g, "<br>")}</p>`;
+        }
+      }
+    }
+    return html;
+  }
+
+  $("chat-msgs").addEventListener("click", (e) => {
+    const btn = e.target.closest(".copy-code");
+    if (!btn) return;
+    const code = btn.closest(".code-block").querySelector("code").textContent;
+    navigator.clipboard && navigator.clipboard.writeText(code).then(() => {
+      const old = btn.textContent;
+      btn.textContent = "Copied";
+      setTimeout(() => { btn.textContent = old; }, 1100);
+    });
+  });
+
+  // ---- Chat Streaming Logic ----
+  const chatMsgsEl = $("chat-msgs");
+  const chatInput = $("chat-input");
+  const btnSend = $("btn-send");
+
+  chatInput.addEventListener("input", () => {
+    chatInput.style.height = "auto";
+    chatInput.style.height = Math.min(160, chatInput.scrollHeight) + "px";
+  });
+  chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (!state.streaming) sendChat();
+    }
+  });
+
+  $("btn-new-chat").addEventListener("click", () => {
+    if (state.chatAbort) state.chatAbort.abort();
+    state.chatHistory = [];
+    chatMsgsEl.innerHTML = `<div class="chat-empty" id="chat-empty"><h2>NimbleChonk Local Chat</h2><p>Connected directly to NimbleChonk on <span class="mono" id="chat-endpoint">:${(state.metrics && state.metrics.port) || 4001}</span> with hybrid radix state caching and live thinking disclosure.</p></div>`;
+    $("chat-meta").textContent = "New session · /v1/chat/completions";
+  });
+
+  btnSend.addEventListener("click", () => {
+    if (state.streaming) {
+      if (state.chatAbort) state.chatAbort.abort();
+    } else {
+      sendChat();
+    }
+  });
+
+  function setStreaming(on) {
+    state.streaming = on;
+    btnSend.textContent = on ? "Stop" : "Send";
+    btnSend.classList.toggle("stop", on);
+  }
+
+  function appendUserBubble(text) {
+    const emp = $("chat-empty");
+    if (emp) emp.remove();
+    const wrap = document.createElement("div");
+    wrap.className = "msg user";
+    wrap.innerHTML = `<div class="msg-role">You</div><div class="msg-bubble">${escHtml(text)}</div>`;
+    chatMsgsEl.appendChild(wrap);
+    chatMsgsEl.scrollTop = chatMsgsEl.scrollHeight;
+  }
+
+  function appendAssistantShell() {
+    const wrap = document.createElement("div");
+    wrap.className = "msg assistant";
+    const badge = document.createElement("span");
+    badge.className = "msg-badge";
+    badge.textContent = "thinking...";
+
+    const role = document.createElement("div");
+    role.className = "msg-role";
+    role.textContent = "NimbleChonk ";
+    role.appendChild(badge);
+
+    const bubble = document.createElement("div");
+    bubble.className = "msg-bubble";
+
+    const thinkDetails = document.createElement("details");
+    thinkDetails.className = "think-box";
+    thinkDetails.hidden = true;
+    const thinkSum = document.createElement("summary");
+    thinkSum.textContent = "Reasoning";
+    const thinkBody = document.createElement("div");
+    thinkBody.className = "think-body";
+    thinkDetails.appendChild(thinkSum);
+    thinkDetails.appendChild(thinkBody);
+
+    const contentDiv = document.createElement("div");
+    contentDiv.className = "md";
+
+    bubble.appendChild(thinkDetails);
+    bubble.appendChild(contentDiv);
+    wrap.appendChild(role);
+    wrap.appendChild(bubble);
+    chatMsgsEl.appendChild(wrap);
+    chatMsgsEl.scrollTop = chatMsgsEl.scrollHeight;
+    return { badge, thinkDetails, thinkSum, thinkBody, contentDiv };
+  }
+
+  async function sendChat() {
+    const text = chatInput.value.trim();
+    if (!text || state.streaming) return;
+    chatInput.value = "";
+    chatInput.style.height = "auto";
+
+    state.chatHistory.push({ role: "user", content: text });
+    appendUserBubble(text);
+    const ui = appendAssistantShell();
+
+    const effort = $("c-effort").value;
+    const temperature = parseFloat($("c-temp").value) || 0.6;
+    const max_tokens = parseInt($("c-max").value, 10) || 2048;
+
+    const ac = new AbortController();
+    state.chatAbort = ac;
+    setStreaming(true);
+    $("chat-meta").textContent = "Streaming...";
+
+    let accThink = "", accContent = "";
+    let t0 = performance.now(), tFirstTok = 0, usage = null;
+    let thinkOpened = false;
+
+    try {
+      const resp = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: (state.metrics && state.metrics.model) || "mistral-5-nano-heretic-mxfp4",
+          messages: state.chatHistory,
+          reasoning_effort: effort,
+          temperature,
+          max_tokens,
+          stream: true,
+          stream_options: { include_usage: true }
+        }),
+        signal: ac.signal
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of chunk.split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === "[DONE]") continue;
+            let obj;
+            try { obj = JSON.parse(payload); } catch (_) { continue; }
+            if (obj.usage) usage = obj.usage;
+            const ch = obj.choices && obj.choices[0];
+            if (ch && ch.delta) {
+              if (!tFirstTok && (ch.delta.content || ch.delta.reasoning_content)) {
+                tFirstTok = performance.now();
+              }
+              if (ch.delta.reasoning_content) {
+                accThink += ch.delta.reasoning_content;
+                ui.thinkDetails.hidden = false;
+                if (!thinkOpened) { ui.thinkDetails.open = true; thinkOpened = true; }
+                ui.thinkBody.textContent = accThink;
+                ui.badge.textContent = "reasoning...";
+              }
+              if (ch.delta.content) {
+                if (thinkOpened && ui.thinkDetails.open && accContent === "") {
+                  ui.thinkDetails.open = false;
+                }
+                accContent += ch.delta.content;
+                ui.contentDiv.innerHTML = renderMarkdown(accContent);
+                const elap = (performance.now() - (tFirstTok || t0)) / 1000;
+                ui.badge.textContent = `streaming · ${elap.toFixed(1)}s`;
+              }
+              chatMsgsEl.scrollTop = chatMsgsEl.scrollHeight;
+            }
+          }
+        }
+      }
+
+      const elapsedGen = Math.max(0.01, (performance.now() - (tFirstTok || t0)) / 1000);
+      if (accThink) {
+        ui.thinkSum.textContent = `Reasoning (${accThink.length} chars)`;
+      }
+      if (usage) {
+        const gen = usage.completion_tokens || 0;
+        const pmt = usage.prompt_tokens || 0;
+        const cac = (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0;
+        const cPct = pmt > 0 ? Math.round(100 * cac / pmt) : 0;
+        const tps = gen / elapsedGen;
+        ui.badge.textContent = `${tps.toFixed(1)} tok/s · ${cPct}% cached · ${gen} tok`;
+      } else {
+        ui.badge.textContent = `done · ${elapsedGen.toFixed(1)}s`;
+      }
+      const msgObj = { role: "assistant", content: accContent };
+      if (accThink) msgObj.reasoning_content = accThink;
+      state.chatHistory.push(msgObj);
+      $("chat-meta").textContent = "Ready · /v1/chat/completions";
+    } catch (err) {
+      if (err.name === "AbortError") {
+        ui.badge.textContent = "stopped";
+        if (accContent || accThink) {
+          const msgObj = { role: "assistant", content: accContent };
+          if (accThink) msgObj.reasoning_content = accThink;
+          state.chatHistory.push(msgObj);
+        }
+      } else {
+        ui.badge.textContent = "error";
+        ui.contentDiv.innerHTML = `<span style="color:var(--err)">Error: ${escHtml(err.message)}</span>`;
+      }
+      $("chat-meta").textContent = "Ready · /v1/chat/completions";
+    } finally {
+      state.chatAbort = null;
+      setStreaming(false);
+    }
+  }
+
+  // Start polling immediately
+  poll();
+})();
+</script>
+</body>
+</html>
