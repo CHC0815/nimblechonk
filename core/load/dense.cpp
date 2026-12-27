@@ -412,6 +412,54 @@ HostMat load_linear(const Checkpoint& ck, const std::string& weight_name) {
     return m;
 }
 
+void quantize_hostmat_mxfp8(HostMat& m) {
+    if (m.kind == MatKind::FP8 || m.rows <= 0 || m.cols <= 0 || (m.cols % 32) != 0) return;
+    const int rows = m.rows, cols = m.cols, nb = cols / 32;
+    const u16* src = (const u16*)m.w.data();
+    std::vector<u8> qw((size_t)rows * (size_t)cols);
+    std::vector<u8> qs((size_t)rows * (size_t)nb);
+    const int nt = std::min(std::max(1, (int)std::thread::hardware_concurrency() / 2), std::max(1, rows / 64));
+    auto worker = [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const u16* row_in = src + (size_t)r * (size_t)cols;
+            u8* row_s = qs.data() + (size_t)r * (size_t)nb;
+            for (int b = 0; b < nb; ++b) {
+                f32 amax = 0.0f;
+                const u16* bp = row_in + (size_t)b * 32;
+                for (int j = 0; j < 32; ++j) {
+                    f32 v = bf16_to_f32(bp[j]);
+                    if (std::isfinite(v)) {
+                        f32 a = std::fabs(v);
+                        if (a > amax) amax = a;
+                    }
+                }
+                int e8 = 127;
+                if (amax > 0.0f) {
+                    int exp_i = (int)std::ceil(std::log2((double)amax / 448.0));
+                    e8 = std::clamp(127 + exp_i, 1, 254);
+                }
+                row_s[b] = (u8)e8;
+            }
+            fp8_encode(row_in, row_s, 1, cols, qw.data() + (size_t)r * (size_t)cols);
+        }
+    };
+    if (nt <= 1) {
+        worker(0, rows);
+    } else {
+        std::vector<std::thread> th;
+        for (int t = 1; t < nt; ++t) {
+            int r0 = (int)((i64)rows * t / nt);
+            int r1 = (int)((i64)rows * (t + 1) / nt);
+            th.emplace_back(worker, r0, r1);
+        }
+        worker(0, (int)((i64)rows / nt));
+        for (auto& t : th) t.join();
+    }
+    m.kind = MatKind::FP8;
+    m.w.swap(qw);
+    m.s.swap(qs);
+}
+
 HostMat concat_rows(const std::vector<const HostMat*>& parts) {
     if (parts.empty()) die("concat_rows: no parts");
     HostMat m;

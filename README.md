@@ -2,8 +2,8 @@
 
 **Fast, lean, Linux-first native C++20/CUDA/AVX-512 inference engine & OpenAI server for full native MXFP4 Mistral 5 Nano 95B-A7B on consumer hardware.**
 
-- **133.6 tok/s** warm decode (`0.00` SSD misses/tok) and **1,804 tok/s** 30K prefill on **RTX 5070 Ti 16 GB + Ryzen 9 9900X + 30 GiB RAM + NVMe** — running full native **MXFP4** weights with zero 2-bit quantization loss.
-- Clean two-part architecture: **`core/`** (kernels, `io_uring` `O_DIRECT`, exclusive 3-tier VRAM/RAM/NVMe paging, compact AVX-512 `experts2.ncx`, optional Q4/FP8 DFlash2 drafter) and **`handling/`** (YAML config, Hard+Soft CPU/RAM/VRAM guardrails, 5-tier Hybrid Radix + NVMe Spillover Cache, OpenAI streaming API on `:4001`, NemoChonk Strata web console).
+- **Up to 202.2 tok/s** warm decode (193–202 tok/s math/reasoning, **157.8 tok/s** code, **161.4 tok/s** non-speculative B=1) and **1,804 tok/s** 30K prefill on **RTX 5070 Ti 16 GB + Ryzen 9 9900X + 30 GiB RAM + NVMe** — keeping all 14,336 routed MoE experts in **full native MXFP4** with zero 2-bit degradation.
+- Clean two-part architecture: **`core/`** (Blackwell `fma.rn.f16x2` MXFP8 dense projections, `L2::evict_first` + Q8 `__dp4a` MXFP4 experts, Zen 5 AVX-512 multi-input `vpshufb`/`vpdpbusd` `experts2.ncx`, `io_uring` `O_DIRECT`, exclusive 3-tier VRAM/RAM/NVMe paging, MTP B=2 & sub-ms Q8 DFlash2 speculative decoding, DuoAttention Sink+Window KV compaction) and **`handling/`** (YAML config, Hard+Soft CPU/RAM/VRAM guardrails, True Multi-Branch Compressed-Edge Radix Trie + System-Prompt Root Anchoring + NVMe Spillover, OpenAI streaming API on `:4001`, NemoChonk Strata web console).
 
 ---
 
@@ -25,13 +25,13 @@ Hardware: **AMD Ryzen 9 9900X** (12C/24T, Zen 5 AVX-512), **NVIDIA RTX 5070 Ti 1
 
 | Benchmark | Measured Result | Notes |
 |---|---:|---|
-| **Warm Decode** (`experts2.ncx` + Zen 5 `vpshufb` + `mix11` + `draft_head`) | **133.6 tok/s** | 2,735 VRAM + 7,683 compact RAM slots (`72.7%` of experts in fast memory), `0.00` SSD misses/tok |
-| **Cold Decode** (pass 1 with `experts2.ncx` + EMA/IDF topics) | **61.2 tok/s** | `2.48` misses/tok, drops to `0.00` misses/tok on pass 2 |
+| **Warm Decode — Math/Reasoning** (`dense_fp8` + `MTP B=2` + `head2`) | **193.3 – 202.2 tok/s** | 2,899 VRAM + 8,148 compact RAM slots (`77.1%` of experts in fast memory), all 14,336 experts native MXFP4 |
+| **Warm Decode — Code (C++20 SPSC)** (`dense_fp8` + `MTP B=2` + `head2`) | **157.8 tok/s** | 67.9–70.6% VRAM hits, crisp coherent C++20 output |
+| **Warm Decode — Non-Speculative B=1** (`dense_fp8` + `head2`) | **161.4 tok/s** | 79.0% VRAM hits, `0.00` SSD misses/tok (up from 130 tok/s baseline) |
+| **Warm Decode — DFlash2 B=4** (`--dflash`, Q8 `__dp4a` + CUDA Graphs) | **145.3 tok/s** | **0.91–0.92 ms/round** Q8 draft (`cos=0.999997` GPU/CPU parity, 2.11× faster than original 68.7 tok/s) |
 | **30K Context Prefill** | **1,804 tok/s** | 30.4K tokens ingested in 16.8 s |
-| **Multi-turn Agentic Cache (`msg-continue`)** | **91% cached (0.34 s)** | Resilient to reasoning-content stripping in coding agents (`pi`, OpenAI clients) |
-| **Edited / Forked History (`radix-rewind`)** | **89% cached (0.23 s)** | Restores deepest 30.2 MB GDP mixer-state checkpoint (or NVMe `nvme-radix` spillover) |
-| **Linux `io_uring` `O_DIRECT` Storage Engine** | **14.0 GiB/s** | 16/16 `t_linux_uring` tests pass, zero Linux page-cache double-buffering |
-| **Opt-in DFlash2 Q4 Drafter (`--dflash`)** | **1.625 ms/round** | 551 MB VRAM (`cos=1.0000000` GPU/CPU parity), batched `h2f_b3` `4.9 ms/round`, **+49% to +81%** on cold/greedy thinking (`2.12–2.33 acc/rnd`) |
+| **Multi-Branch System/Turn Prefix Cache (`radix-rewind` / `msg-continue`)** | **Instant rewind** | Compressed-edge Radix Trie with automatic system+tools `"root"` anchor + Tier 3.5 NVMe `O_DIRECT` spillover |
+| **Linux `io_uring` `O_DIRECT` Storage Engine** | **11.5 – 14.0 GiB/s** | 16/16 `t_linux_uring` + 20/20 `t_radix_kv` GPU KV-compaction tests pass |
 
 ---
 
@@ -113,16 +113,20 @@ memory:
   ram_reserve_hard_gib: 3.0    # Hard /proc/meminfo MemAvailable floor
   ram_reserve_soft_gib: 4.0    # Soft floor (spills Radix checkpoints to NVMe when crossed)
   vram_reserve_hard_mb: 300.0  # NVML physical free VRAM hard floor
-  vram_reserve_soft_mb: 512.0  # Soft VRAM headroom target
+  vram_reserve_soft_mb: 352.0  # Soft VRAM headroom target (2,899 VRAM expert slots on 16 GB)
+  kv_window: 0                 # Optional DuoAttention Sink+Window KV cap (0 = exact DSA; e.g. 16384 bounds KV VRAM)
+  kv_sink: 64                  # Initial sink tokens preserved during kv_window compaction
 
 core:
+  dense_fp8: true              # MXFP8 GDP dense weights (+1.06 GB VRAM = +320 more hot MXFP4 experts)
+  mtp_spec: true               # Built-in MTP B=2 speculation (auto-disabled when dflash2.enabled)
   cpu_hard_cap_pct: 90         # Physical cores only (e.g. 10/12 on 9900X; ignores SMT)
   cpu_soft_cap_pct: 80         # Dynamic loadavg soft throttle
 
 radix:
   enabled: true
   msg_continue: true
-  disk_spillover: true         # Tier 3.5 NVMe session spillover + 300s idle shedding
+  disk_spillover: true         # Tier 3.5 NVMe session spillover + multi-branch compressed-edge Radix Trie
   disk_cache_max_gb: 8.0
 ```
 

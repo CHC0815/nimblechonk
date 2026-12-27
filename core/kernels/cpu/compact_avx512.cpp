@@ -7,6 +7,7 @@
 #include "conv_avx512.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 
@@ -92,6 +93,15 @@ CX_INLINE __m512 unit_vec(const Unit& U, int v) {
 using XDigits = ek::XDigits;          // the layout of ek::Pool's digits (an AltKernel task receives them as they are)
 CX_INLINE __m512i bcast4(const int8_t* p) { int v; memcpy(&v, p, 4); return _mm512_set1_epi32(v); }
 
+// Fast 1-digit Q8_0 VNNI W1 (3x fewer vpdpbusd ALU ops, cos > 0.99998; set NC_EXACT_W1=1 for 3-digit i24 canonical parity)
+static inline bool cx_fast_q8_w1() {
+    static const bool on = []() {
+        const char* e = std::getenv("NC_EXACT_W1");
+        return !(e && e[0] == '1');
+    }();
+    return on;
+}
+
 // W1 of one group of r packed rows (FULL: r == 16, tiles `ts` bytes apart: 256 alone, 512 inside an interleaved pair)
 // -> 16 pre-activations (lanes >= r: 0)
 template <int MODE, bool FULL>
@@ -101,13 +111,30 @@ CX_INLINE __m512 w1_group(const u8* gp, int r, size_t ts_full, const Unit& U, co
     const size_t ls = FULL ? 64 : (size_t)4 * r, ts = FULL ? ts_full : (size_t)16 * r;
     const __mmask64 lm = FULL ? ~0ull : ((1ull << (4 * r)) - 1);
     __m512 z = _mm512_setzero_ps();
+    if (cx_fast_q8_w1()) {
+        const __m512 M16 = _mm512_set1_ps(65536.0f);
+        for (int b = 0; b < NB1; b++) {
+            const u8* t = gp + ts * b;
+            __m512i l2 = _mm512_set1_epi32(xq.corr[2][b]);
+            __m512i h2 = _mm512_setzero_si512();
+            for (int q = 0; q < 4; q++) {
+                const __m512i v = FULL ? _mm512_loadu_si512(t + 64 * q) : _mm512_maskz_mov_epi8(lm, _mm512_loadu_si512(t + ls * q));
+                const __m512i wl = _mm512_shuffle_epi8(T1, _mm512_and_si512(v, M0F));
+                const __m512i wh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(v, 4), M0F));
+                const int o = 32 * b + 8 * q;
+                l2 = _mm512_dpbusd_epi32(l2, wl, bcast4(xq.d[2] + o));
+                h2 = _mm512_dpbusd_epi32(h2, wh, bcast4(xq.d[2] + o + 4));
+            }
+            const __m512 f = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(l2, h2)), M16);
+            z = _mm512_fmadd_ps(_mm512_mul_ps(f, _mm512_set1_ps(xq.half_step[b])), unit_vec<MODE>(U, b), z);
+        }
+        return z;
+    }
     for (int b = 0; b < NB1; b++) {
         const u8* t = gp + ts * b;
         __m512i l0 = _mm512_set1_epi32(xq.corr[0][b]), l1 = _mm512_set1_epi32(xq.corr[1][b]), l2 = _mm512_set1_epi32(xq.corr[2][b]);
         __m512i h0 = _mm512_setzero_si512(), h1 = h0, h2 = h0;
         for (int q = 0; q < 4; q++) {
-            // short group: a plain 64-byte load (the record always continues past the W1 codes: W2 codes, scales,
-            // padding) whose bytes beyond the 4r of the line are zeroed
             const __m512i v = FULL ? _mm512_loadu_si512(t + 64 * q) : _mm512_maskz_mov_epi8(lm, _mm512_loadu_si512(t + ls * q));
             const __m512i wl = _mm512_shuffle_epi8(T1, _mm512_and_si512(v, M0F));
             const __m512i wh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(v, 4), M0F));
@@ -129,6 +156,32 @@ CX_INLINE void w1_pair(const u8* gp, const Unit& U0, const Unit& U1, const XDigi
     const __m512i T1 = _mm512_load_si512(TBL1.v);
     const __m512i M0F = _mm512_set1_epi8(0x0F);
     __m512 a0 = _mm512_setzero_ps(), a1 = a0;
+    if (cx_fast_q8_w1()) {
+        const __m512 M16 = _mm512_set1_ps(65536.0f);
+        for (int b = 0; b < NB1; b++) {
+            const u8* t0 = gp + 512 * (size_t)b;
+            const u8* t1 = t0 + 256;
+            const __m512i c2 = _mm512_set1_epi32(xq.corr[2][b]);
+            __m512i l2 = c2, h2 = _mm512_setzero_si512();
+            __m512i m2 = c2, k2 = _mm512_setzero_si512();
+            for (int q = 0; q < 4; q++) {
+                const __m512i v = _mm512_loadu_si512(t0 + 64 * q), u = _mm512_loadu_si512(t1 + 64 * q);
+                const __m512i wl = _mm512_shuffle_epi8(T1, _mm512_and_si512(v, M0F));
+                const __m512i wh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(v, 4), M0F));
+                const __m512i ul = _mm512_shuffle_epi8(T1, _mm512_and_si512(u, M0F));
+                const __m512i uh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(u, 4), M0F));
+                const int o = 32 * b + 8 * q;
+                const __m512i x2 = bcast4(xq.d[2] + o), y2 = bcast4(xq.d[2] + o + 4);
+                l2 = _mm512_dpbusd_epi32(l2, wl, x2); h2 = _mm512_dpbusd_epi32(h2, wh, y2);
+                m2 = _mm512_dpbusd_epi32(m2, ul, x2); k2 = _mm512_dpbusd_epi32(k2, uh, y2);
+            }
+            const __m512 scale_x = _mm512_mul_ps(_mm512_set1_ps(xq.half_step[b]), M16);
+            a0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(l2, h2)), scale_x), unit_vec<M0>(U0, b), a0);
+            a1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(m2, k2)), scale_x), unit_vec<M1>(U1, b), a1);
+        }
+        z0 = a0; z1 = a1;
+        return;
+    }
     for (int b = 0; b < NB1; b++) {
         const u8* t0 = gp + 512 * (size_t)b;
         const u8* t1 = t0 + 256;
@@ -184,6 +237,77 @@ CX_INLINE void w1_pair_any(const u8* gp, const Unit& U0, const Unit& U1, const X
     }
     z0 = w1_group_any<true>(gp, 16, 512, U0, xq);
     z1 = w1_group_any<true>(gp + 256, 16, 512, U1, xq);
+}
+
+// Multi-input batched W1 pair (N_IN = 2..4, or dynamic 2..8): decodes 4-bit nibbles (vpshufb) and scale palettes ONCE!
+template <int M0, int M1, int N_IN>
+CX_INLINE void w1_pair_batch_n(const u8* gp, const Unit& U0, const Unit& U1,
+                               const XDigits* const* xqs, __m512* z0, __m512* z1) {
+    const __m512i T1 = _mm512_load_si512(TBL1.v);
+    const __m512i M0F = _mm512_set1_epi8(0x0F);
+    const __m512 M16 = _mm512_set1_ps(65536.0f);
+    __m512 a0[N_IN], a1[N_IN];
+    for (int i = 0; i < N_IN; ++i) { a0[i] = _mm512_setzero_ps(); a1[i] = _mm512_setzero_ps(); }
+    for (int b = 0; b < NB1; b++) {
+        const u8* t0 = gp + 512 * (size_t)b;
+        const u8* t1 = t0 + 256;
+        __m512i l2[N_IN], h2[N_IN], m2[N_IN], k2[N_IN];
+        for (int i = 0; i < N_IN; ++i) {
+            const __m512i c2 = _mm512_set1_epi32(xqs[i]->corr[2][b]);
+            l2[i] = c2; h2[i] = _mm512_setzero_si512();
+            m2[i] = c2; k2[i] = _mm512_setzero_si512();
+        }
+        for (int q = 0; q < 4; q++) {
+            const __m512i v = _mm512_loadu_si512(t0 + 64 * q), u = _mm512_loadu_si512(t1 + 64 * q);
+            const __m512i wl = _mm512_shuffle_epi8(T1, _mm512_and_si512(v, M0F));
+            const __m512i wh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(v, 4), M0F));
+            const __m512i ul = _mm512_shuffle_epi8(T1, _mm512_and_si512(u, M0F));
+            const __m512i uh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(u, 4), M0F));
+            const int o = 32 * b + 8 * q;
+            for (int i = 0; i < N_IN; ++i) {
+                const __m512i x2 = bcast4(xqs[i]->d[2] + o), y2 = bcast4(xqs[i]->d[2] + o + 4);
+                l2[i] = _mm512_dpbusd_epi32(l2[i], wl, x2); h2[i] = _mm512_dpbusd_epi32(h2[i], wh, y2);
+                m2[i] = _mm512_dpbusd_epi32(m2[i], ul, x2); k2[i] = _mm512_dpbusd_epi32(k2[i], uh, y2);
+            }
+        }
+        const __m512 s0 = unit_vec<M0>(U0, b);
+        const __m512 s1 = unit_vec<M1>(U1, b);
+        for (int i = 0; i < N_IN; ++i) {
+            const __m512 sx = _mm512_mul_ps(_mm512_set1_ps(xqs[i]->half_step[b]), M16);
+            a0[i] = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(l2[i], h2[i])), sx), s0, a0[i]);
+            a1[i] = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(m2[i], k2[i])), sx), s1, a1[i]);
+        }
+    }
+    for (int i = 0; i < N_IN; ++i) { z0[i] = a0[i]; z1[i] = a1[i]; }
+}
+
+template <int M0, int M1>
+CX_INLINE void w1_pair_batch_dispatch(const u8* gp, const Unit& U0, const Unit& U1,
+                                      const XDigits* const* xqs, int n_act, __m512* z0, __m512* z1) {
+    int off = 0;
+    while (off < n_act) {
+        const int rem = n_act - off;
+        if (rem >= 4)      { w1_pair_batch_n<M0, M1, 4>(gp, U0, U1, xqs + off, z0 + off, z1 + off); off += 4; }
+        else if (rem == 3) { w1_pair_batch_n<M0, M1, 3>(gp, U0, U1, xqs + off, z0 + off, z1 + off); off += 3; }
+        else if (rem == 2) { w1_pair_batch_n<M0, M1, 2>(gp, U0, U1, xqs + off, z0 + off, z1 + off); off += 2; }
+        else               { w1_pair<M0, M1>(gp, U0, U1, *xqs[off], z0[off], z1[off]); off += 1; }
+    }
+}
+
+CX_INLINE void w1_pair_batch_any(const u8* gp, const Unit& U0, const Unit& U1,
+                                 const XDigits* const* xqs, int n_act, bool pair, __m512* z0, __m512* z1) {
+    const int m0 = mode_of(U0.w), m1 = mode_of(U1.w);
+    if (cx_fast_q8_w1() && pair && (m0 == 2 || m0 == 4) && (m1 == 2 || m1 == 4)) {
+        if (m0 == 2) {
+            if (m1 == 2) w1_pair_batch_dispatch<2, 2>(gp, U0, U1, xqs, n_act, z0, z1);
+            else         w1_pair_batch_dispatch<2, 4>(gp, U0, U1, xqs, n_act, z0, z1);
+        } else {
+            if (m1 == 2) w1_pair_batch_dispatch<4, 2>(gp, U0, U1, xqs, n_act, z0, z1);
+            else         w1_pair_batch_dispatch<4, 4>(gp, U0, U1, xqs, n_act, z0, z1);
+        }
+        return;
+    }
+    for (int i = 0; i < n_act; ++i) w1_pair_any(gp, U0, U1, *xqs[i], pair, z0[i], z1[i]);
 }
 
 // W2: one pass over N active columns of a block (as ek's w2_pass; LAST applies the unit's scales)
@@ -329,6 +453,82 @@ void run_task(TaskState& w, const XDigits& xq, const u8* rec, int u, float* out,
     w2_block(w, out, c2 + 384ull * na, w.hg + na, mb, UB);
 }
 
+void run_task_batch(TaskState& w, const XDigits* const* xqs, int n_act, const u8* rec, int u,
+                    float* const* outs, bool touch, bool spf, bool pair) {
+    for (int i = 0; i < n_act; ++i) std::memset(outs[i], 0, sizeof(float) * NO);
+    const u64 m = rd64(rec + MASK_OFF + 8 * u);
+    const int p0 = rd16(rec + PREFIX_OFF + 2 * u);
+    const int n = __builtin_popcountll(m);
+    if (!n) return;
+    const u8* tc = rec + CODES_OFF + 384ull * p0;
+    const u8* sp = rec + rd32(rec + 20) + rd32(rec + SOFF_OFF + 4 * u);
+    if (spf) {
+        const u8* se = rec + rd32(rec + 20) + rd32(rec + SOFF_OFF + 4 * (u + 1)) + 16;
+        for (const u8* p = (const u8*)((uintptr_t)sp & ~(uintptr_t)63); p < se; p += 64) _mm_prefetch((const char*)p, _MM_HINT_T0);
+    }
+    alignas(64) float hgb[8][64];
+    u64 hm[8] = {};
+    Unit U;
+    const int full = n >> 4, pairs = full >> 1;
+    for (int p = 0; p < pairs; p++) {
+        Unit U2;
+        open_unit(sp, NB1, U);
+        open_unit(sp + U.size, NB1, U2);
+        sp += U.size + U2.size;
+        __m512 z0[8], z1[8];
+        w1_pair_batch_any(tc + 12288ull * p, U, U2, xqs, n_act, pair, z0, z1);
+        for (int i = 0; i < n_act; ++i) {
+            const __m512 h0 = ek::act_ps(z0[i]), h1 = ek::act_ps(z1[i]);
+            _mm512_store_ps(hgb[i] + 32 * p, h0);
+            _mm512_store_ps(hgb[i] + 32 * p + 16, h1);
+            hm[i] |= ((u64)_mm512_cmp_ps_mask(h0, _mm512_setzero_ps(), _CMP_NEQ_UQ) | ((u64)_mm512_cmp_ps_mask(h1, _mm512_setzero_ps(), _CMP_NEQ_UQ) << 16)) << (32 * p);
+        }
+    }
+    for (int gi = 2 * pairs; 16 * gi < n; gi++) {
+        const int r = n - 16 * gi < 16 ? n - 16 * gi : 16;
+        open_unit(sp, NB1, U);
+        sp += U.size;
+        const u8* gp = tc + 6144ull * gi;
+        for (int i = 0; i < n_act; ++i) {
+            const __m512 z = r == 16 ? w1_group_any<true>(gp, 16, 256, U, *xqs[i]) : w1_group_any<false>(gp, r, 0, U, *xqs[i]);
+            const __m512 h = ek::act_ps(z);
+            _mm512_store_ps(hgb[i] + 16 * gi, h);
+            hm[i] |= (u64)_mm512_cmp_ps_mask(h, _mm512_setzero_ps(), _CMP_NEQ_UQ) << (16 * gi);
+        }
+    }
+    u64 hm_all = 0;
+    for (int i = 0; i < n_act; ++i) {
+        if (n < 64) hm[i] &= (1ull << n) - 1;
+        hm_all |= hm[i];
+    }
+    const int na = __builtin_popcount((u32)m), nb = n - na;
+    const u8* c2 = rec + rd32(rec + 36) + 384ull * p0;
+    Unit UA, UB;
+    if (na) { open_unit(sp, 48, UA); sp += UA.size; }
+    if (nb) { open_unit(sp, 48, UB); sp += UB.size; }
+    if (touch && hm_all) {
+        __m512i a = _mm512_setzero_si512();
+        u64 t = hm_all;
+        while (t) {
+            const int k = (int)_tzcnt_u64(t); t &= t - 1;
+            const u8* c = c2 + 384ull * k;
+            a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 192));
+            a = _mm512_xor_si512(a, _mm512_loadu_si512(c));
+            a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 256));
+            a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 64));
+            a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 320));
+            a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 128));
+        }
+        w.sink ^= (u32)_mm512_cvtsi512_si32(a);
+    }
+    for (int i = 0; i < n_act; ++i) {
+        const u32 ma = na ? (u32)(hm[i] & ((1ull << na) - 1)) : 0u;
+        const u32 mb = nb ? (u32)((hm[i] >> na) & ((1ull << nb) - 1)) : 0u;
+        w2_block(w, outs[i], c2, hgb[i], ma, UA);
+        w2_block(w, outs[i], c2 + 384ull * na, hgb[i] + na, mb, UB);
+    }
+}
+
 // ---- the AltKernel of ek::Pool (avx512::alt_kernel() below)
 static_assert(sizeof(TaskState) <= 4096, "task scratch");
 void alt_task(const XDigits& xq, const u8* rec, int u, float* out, void* scratch, const u8* pf, const u8* pf_end, bool touch_w2) {
@@ -337,11 +537,18 @@ void alt_task(const XDigits& xq, const u8* rec, int u, float* out, void* scratch
     w.pf_end = pf_end;
     run_task(w, xq, rec, u, out, touch_w2, true, true);       // prefetch_scales and pair_w1: cx::Pool's defaults
 }
+void alt_task_batch(const XDigits* const* xqs, int n_act, const u8* rec, int u, float* const* outs, void* scratch,
+                    const u8* pf, const u8* pf_end, bool touch_w2) {
+    TaskState& w = *(TaskState*)scratch;
+    w.pf_cur = pf;
+    w.pf_end = pf_end;
+    run_task_batch(w, xqs, n_act, rec, u, outs, touch_w2, true, true);
+}
 } // namespace
 const u8* alt_w1_stream(const u8* rec, int u);
 void alt_hint_next(const u8* rec, int u);
 namespace {
-const ek::AltKernel ALT_KERNEL = {alt_task, alt_w1_stream, alt_hint_next, sizeof(TaskState)};
+const ek::AltKernel ALT_KERNEL = {alt_task, alt_w1_stream, alt_hint_next, sizeof(TaskState), alt_task_batch};
 
 } // namespace
 

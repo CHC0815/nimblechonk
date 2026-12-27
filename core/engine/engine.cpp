@@ -612,6 +612,17 @@ struct Engine::Impl {
     bool h2_own_scr = false;
     int h2_cap2 = 0;                   // rows the two-pass selection may hold (more: full pass)
     std::vector<std::pair<u32, u32>> h2_pairs;
+    // Batched step_rows(B) certified two-pass head2 / FP8 head buffers
+    dptr rows_u_d = 0, rows_part_d = 0, rows_cand_out_d = 0, rows_logits_d = 0;
+    size_t rows_cand_stride = 0;
+    int rows_head_cap = 0;
+    int rows_logits_cap = 0;
+    std::vector<u32> rows_h_cand;
+    std::vector<int> rows_cand_id[8];
+    std::vector<f32> rows_cand_val[8];
+    LogitCands rows_cands[8];
+    bool rows_batch_ok[8] = {};
+    f32 rows_batch_delta = 0.0f;
     // draft head (EngineOptions::draft_head)
     gpu::DraftMat dm;
     dptr dh_x4[2] = {0, 0}, dh_hn[2] = {0, 0};     // two banks of four hidden states and their norms
@@ -882,6 +893,11 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         memcpy(k.r_sc, hb.r_sc, sizeof(k.r_sc));
         k.g_mix = upload_f32(hb.g_mix, H, "attention_norm");
         if (k.spec.mixer == 'M') {
+            if (opt_.dense_fp8) {
+                quantize_hostmat_mxfp8(hb.gdp.wqkvg);
+                quantize_hostmat_mxfp8(hb.gdp.wdb);
+                quantize_hostmat_mxfp8(hb.gdp.wo);
+            }
             // one mat-vec for wqkvg and wdb: same input, same columns; the 96 db rows go behind the
             // 18,432 qkvg rows (per row the mat-vec computes the same value whatever the matrix height: t_linear --p3)
             if (opt_.fuse_db && hb.gdp.wqkvg.kind == hb.gdp.wdb.kind && hb.gdp.wqkvg.cols == hb.gdp.wdb.cols) {
@@ -972,7 +988,11 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         m.g_out = upload_f32(hh.g_out, H, "norm.weight");
         if (hh.out.rows != c.vocab || hh.out.cols != c.dim) die("engine: output.weight shape does not match the configuration");
         h2_on_ = false;
-        if (!opt_.head2) h2_why_ = "off";
+        if (opt_.dense_fp8 && opt_.dflash_taps) {
+            quantize_hostmat_mxfp8(hh.out);
+            h2_why_ = "dense_fp8";
+            opt_.draft_head = false;
+        } else if (!opt_.head2) h2_why_ = "off";
         else if (!gpu::linear_pack12()) h2_why_ = "packing off";
         else {
             std::string why;
@@ -1324,7 +1344,7 @@ Engine::~Engine() {
     if (m.pr_st) gpu::release(m.pr_st);
     for (dptr p : {m.dh_x4[0], m.dh_x4[1], m.dh_hn[0], m.dh_hn[1], m.dh_u4, m.dh_part4, m.dh_ck[0], m.dh_ck[1]}) if (p) gpu::release(p);
     for (void* p : {(void*)m.dh_out_h, (void*)m.dh_flag_h}) if (p) gpu::free_pinned(p);
-    for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.tap_buf, m.df_logits_d, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
+    for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.tap_buf, m.df_logits_d, m.rows_u_d, m.rows_part_d, m.rows_cand_out_d, m.rows_logits_d, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
                    m.ikw, m.iq, m.o, m.xla[0], m.xla[1], m.cand_scr, m.cand_out, m.yg, m.ycd, m.brun_d, m.u2r, m.cw_what, m.hints, m.xlate, m.gsnap,
                    m.rrun_d})
         if (p) gpu::release(p);
@@ -1455,9 +1475,9 @@ void Engine::dflash_project_topk(gpu::dptr hidden_d, int n_pos, int topk, std::v
         m.df_logits_d = gpu::alloc_n<f32>((size_t)m.df_logits_cap * (size_t)V);
     }
     if (h2_on_) {
-        gpu::head2_full_batch(m.h2, hidden_d, m.df_logits_d, n_pos);
+        gpu::head2_coarse_logits_batch(m.h2, hidden_d, m.df_logits_d, n_pos);
     } else if (m.out.w) {
-        if (n_pos <= 4) gpu::mv(m.out, hidden_d, m.df_logits_d, n_pos);
+        if (n_pos <= 8) gpu::mv(m.out, hidden_d, m.df_logits_d, n_pos);
         else gpu::gemm(m.out, hidden_d, m.df_logits_d, n_pos);
     } else {
         die("dflash_project_topk: no output head loaded");
@@ -1588,6 +1608,26 @@ void Engine::rewind(const std::vector<f32>& v, int pos) {
     if (m_->mt) m_->mt->forget(pos);
     pos_ = pos;
     logits_state_ = 0;
+}
+
+int Engine::compact_kv_window(int kv_window, int kv_sink) {
+    if (kv_window <= 0 || pos_ < kv_window) return pos_;
+    pair_close_("compact_kv_window");
+    rows_end();
+    mtp_cancel_();
+    cert_abort();
+    gpu::sync();
+    const int sink = std::clamp(kv_sink, 0, kv_window / 2);
+    const int headroom = std::max(64, kv_window / 8);
+    const int keep_tail = std::max(1, kv_window - sink - headroom);
+    if (sink + keep_tail >= pos_) return pos_;
+    for (Blk& b : m_->blk) {
+        if (b.att) gpu::attn_compact_window(b.att, sink, keep_tail);
+    }
+    if (m_->mt) m_->mt->reset();
+    pos_ = sink + keep_tail;
+    logits_state_ = 0;
+    return pos_;
 }
 
 void Engine::reset() {

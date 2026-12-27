@@ -1,4 +1,4 @@
-// radix_cache.cpp — Hybrid Radix State Cache + Message-Level Continuation + NVMe Spillover.
+// radix_cache.cpp — Multi-Branch Compressed-Edge Radix Trie + Message-Level Continuation + NVMe Spillover.
 #include "radix/radix_cache.h"
 
 #include <sys/stat.h>
@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 
 namespace nc {
 namespace {
@@ -85,6 +86,179 @@ void render_messages_tail(const Tekken& tok, const std::vector<ChatMessage>& msg
         else chat_assistant(tok, m, out_ids);
     }
 }
+
+RadixCache::RadixCache() : root_(std::make_unique<RadixNode>()) {}
+
+// =================================================================================================
+// Multi-Branch Compressed-Edge Radix Trie helpers
+// =================================================================================================
+
+RadixNode* RadixCache::trie_insert_path(const std::vector<int>& ids) {
+    if (!root_) root_ = std::make_unique<RadixNode>();
+    RadixNode* cur = root_.get();
+    size_t pos = 0;
+    const size_t n = ids.size();
+
+    while (pos < n) {
+        RadixNode* match_child = nullptr;
+        size_t match_idx = 0;
+        for (size_t i = 0; i < cur->children.size(); ++i) {
+            if (!cur->children[i]->edge_ids.empty() && cur->children[i]->edge_ids[0] == ids[pos]) {
+                match_child = cur->children[i].get();
+                match_idx = i;
+                break;
+            }
+        }
+        if (!match_child) {
+            auto leaf = std::make_unique<RadixNode>();
+            leaf->edge_ids.assign(ids.begin() + (ptrdiff_t)pos, ids.end());
+            leaf->depth = n;
+            leaf->parent = cur;
+            RadixNode* raw = leaf.get();
+            cur->children.push_back(std::move(leaf));
+            return raw;
+        }
+        const auto& edge = match_child->edge_ids;
+        size_t k = 0;
+        const size_t lim = std::min(edge.size(), n - pos);
+        while (k < lim && edge[k] == ids[pos + k]) ++k;
+
+        if (k == edge.size()) {
+            // Matched entire compressed edge; descend
+            pos += k;
+            cur = match_child;
+            continue;
+        }
+        // Split compressed edge at k: cur -> mid (edge[0..k)) -> { old child (edge[k..]), optional new leaf }
+        auto mid = std::make_unique<RadixNode>();
+        mid->edge_ids.assign(edge.begin(), edge.begin() + (ptrdiff_t)k);
+        mid->depth = cur->depth + k;
+        mid->parent = cur;
+
+        std::unique_ptr<RadixNode> old_child = std::move(cur->children[match_idx]);
+        old_child->edge_ids.erase(old_child->edge_ids.begin(), old_child->edge_ids.begin() + (ptrdiff_t)k);
+        old_child->parent = mid.get();
+
+        RadixNode* mid_raw = mid.get();
+        mid->children.push_back(std::move(old_child));
+        cur->children[match_idx] = std::move(mid);
+
+        pos += k;
+        if (pos == n) return mid_raw;
+
+        auto leaf = std::make_unique<RadixNode>();
+        leaf->edge_ids.assign(ids.begin() + (ptrdiff_t)pos, ids.end());
+        leaf->depth = n;
+        leaf->parent = mid_raw;
+        RadixNode* raw = leaf.get();
+        mid_raw->children.push_back(std::move(leaf));
+        return raw;
+    }
+    return cur;
+}
+
+RadixNode* RadixCache::trie_find_deepest_state(const std::vector<int>& ids, size_t max_depth) const {
+    if (!root_) return nullptr;
+    RadixNode* cur = root_.get();
+    RadixNode* best = nullptr;
+    size_t pos = 0;
+    const size_t n = std::min(ids.size(), max_depth);
+
+    while (pos < n) {
+        RadixNode* next = nullptr;
+        for (const auto& ch : cur->children) {
+            if (!ch->edge_ids.empty() && ch->edge_ids[0] == ids[pos]) {
+                next = ch.get();
+                break;
+            }
+        }
+        if (!next) break;
+        const auto& edge = next->edge_ids;
+        if (pos + edge.size() > n) break;
+        if (!std::equal(edge.begin(), edge.end(), ids.begin() + (ptrdiff_t)pos)) break;
+        pos += edge.size();
+        cur = next;
+        if (cur->has_state() && cur->depth <= max_depth) {
+            best = cur;
+        }
+    }
+    return best;
+}
+
+void RadixCache::trie_collect_stateful(const RadixNode* n, std::vector<const RadixNode*>& out) const {
+    if (!n) return;
+    if (n->has_state()) out.push_back(n);
+    for (const auto& ch : n->children) trie_collect_stateful(ch.get(), out);
+}
+
+void RadixCache::trie_collect_stateful_mut(RadixNode* n, std::vector<RadixNode*>& out) {
+    if (!n) return;
+    if (n->has_state()) out.push_back(n);
+    for (auto& ch : n->children) trie_collect_stateful_mut(ch.get(), out);
+}
+
+void RadixCache::trie_prune_empty(RadixNode* n) {
+    while (n && n != root_.get()) {
+        RadixNode* p = n->parent;
+        if (!n->has_state() && n->children.empty()) {
+            // Remove empty leaf from parent
+            auto& sibs = p->children;
+            for (auto it = sibs.begin(); it != sibs.end(); ++it) {
+                if (it->get() == n) { sibs.erase(it); break; }
+            }
+            n = p;
+            continue;
+        }
+        if (!n->has_state() && n->children.size() == 1) {
+            // Merge redundant internal node with its single child to keep edges compressed
+            std::unique_ptr<RadixNode> only = std::move(n->children[0]);
+            std::vector<int> merged;
+            merged.reserve(n->edge_ids.size() + only->edge_ids.size());
+            merged.insert(merged.end(), n->edge_ids.begin(), n->edge_ids.end());
+            merged.insert(merged.end(), only->edge_ids.begin(), only->edge_ids.end());
+            only->edge_ids = std::move(merged);
+            only->parent = p;
+            for (auto& slot : p->children) {
+                if (slot.get() == n) { slot = std::move(only); break; }
+            }
+            break;
+        }
+        break;
+    }
+}
+
+void RadixCache::trie_reconstruct_ids(const RadixNode* n, std::vector<int>& out) {
+    std::vector<const RadixNode*> chain;
+    for (const RadixNode* cur = n; cur && cur->parent; cur = cur->parent) {
+        chain.push_back(cur);
+    }
+    out.clear();
+    out.reserve(n ? n->depth : 0);
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        out.insert(out.end(), (*it)->edge_ids.begin(), (*it)->edge_ids.end());
+    }
+}
+
+size_t RadixCache::trie_count_nodes(const RadixNode* n) {
+    if (!n) return 0;
+    size_t c = 1;
+    for (const auto& ch : n->children) c += trie_count_nodes(ch.get());
+    return c;
+}
+
+size_t RadixCache::stateful_node_count() const {
+    std::vector<const RadixNode*> v;
+    trie_collect_stateful(root_.get(), v);
+    return v.size();
+}
+
+size_t RadixCache::trie_node_count() const {
+    return trie_count_nodes(root_.get());
+}
+
+// =================================================================================================
+// Tier 3.5 NVMe Spillover
+// =================================================================================================
 
 void RadixCache::init_disk(const std::string& resolved_dir, const Checkpoint* ck) {
     ck_ = ck;
@@ -246,7 +420,6 @@ bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
         return false;
     }
 
-    // Remove any existing entry with same hash (collision guard)
     for (size_t i = 0; i < disk_entries_.size(); ++i) {
         if (disk_entries_[i].prefix_hash == hash) {
             if (disk_used_bytes_ >= disk_entries_[i].bytes) disk_used_bytes_ -= disk_entries_[i].bytes;
@@ -276,30 +449,55 @@ bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
     return true;
 }
 
+// =================================================================================================
+// RAM Checkpoint Eviction (LRU leaf-first, preserving shared ancestors & "root")
+// =================================================================================================
+
 size_t RadixCache::evict_ram_checkpoints(size_t keep_count, bool keep_root_only) {
     size_t evicted = 0;
+    std::vector<RadixNode*> nodes;
+    trie_collect_stateful_mut(root_.get(), nodes);
+
     if (keep_root_only) {
-        for (auto it = checkpoints.begin(); it != checkpoints.end();) {
-            if (it->label != "root") {
-                it = checkpoints.erase(it);
+        for (RadixNode* n : nodes) {
+            if (n->label != "root") {
+                n->state.clear();
+                n->state.shrink_to_fit();
                 evicted++;
-            } else {
-                ++it;
             }
         }
+        // Post-order prune of empty leaves/single-child chains (no pointer invalidation)
+        std::function<void(RadixNode*)> prune_post = [&](RadixNode* cur) {
+            for (size_t i = cur->children.size(); i > 0; --i) {
+                prune_post(cur->children[i - 1].get());
+            }
+            if (cur != root_.get()) trie_prune_empty(cur);
+        };
+        if (root_) prune_post(root_.get());
         return evicted;
     }
-    while (checkpoints.size() > keep_count) {
-        size_t start_idx = (!checkpoints.empty() && checkpoints[0].label == "root" && checkpoints.size() > 1) ? 1 : 0;
-        size_t evict_idx = start_idx;
-        u64 oldest = checkpoints[start_idx].last_used;
-        for (size_t i = start_idx + 1; i < checkpoints.size(); ++i) {
-            if (checkpoints[i].last_used < oldest) {
-                oldest = checkpoints[i].last_used;
-                evict_idx = i;
+
+    while (nodes.size() > keep_count) {
+        // Prefer evicting non-root leaves (nodes with no children) before shared ancestors, ordered by LRU
+        RadixNode* victim = nullptr;
+        size_t victim_idx = 0;
+        bool victim_is_leaf = false;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            RadixNode* n = nodes[i];
+            if (n->label == "root" && nodes.size() > 1) continue;
+            bool is_leaf = n->children.empty();
+            if (!victim || (is_leaf && !victim_is_leaf) ||
+                (is_leaf == victim_is_leaf && n->last_used < victim->last_used)) {
+                victim = n;
+                victim_idx = i;
+                victim_is_leaf = is_leaf;
             }
         }
-        checkpoints.erase(checkpoints.begin() + (ptrdiff_t)evict_idx);
+        if (!victim) break;
+        victim->state.clear();
+        victim->state.shrink_to_fit();
+        trie_prune_empty(victim);
+        nodes.erase(nodes.begin() + (ptrdiff_t)victim_idx);
         evicted++;
     }
     return evicted;
@@ -309,7 +507,7 @@ void RadixCache::clear(Engine* eng, DFlash2Gen* dflash) {
     if (eng) eng->reset();
     if (dflash) dflash->reset();
     kv_ids.clear();
-    checkpoints.clear();
+    root_ = std::make_unique<RadixNode>();
     last_conv.eos = false;
 }
 
@@ -329,7 +527,6 @@ bool RadixCache::extends_last_conv(const Engine& eng, const std::vector<ChatMess
     if (am.role != "assistant") return false;
     if (strip_space(am.content) != strip_space(last_conv.content)) return false;
     if (!same_tool_calls(am.tool_calls, last_conv.calls)) return false;
-    // Crucial for Pi / OpenAI clients that strip reasoning_content on replay
     if (!am.reasoning.empty() && am.reasoning != last_conv.reasoning) return false;
     const std::string& next_role = msgs[n + 1].role;
     if (next_role != "user" && !(next_role == "tool" && !last_conv.calls.empty())) return false;
@@ -339,40 +536,31 @@ bool RadixCache::extends_last_conv(const Engine& eng, const std::vector<ChatMess
 void RadixCache::save_checkpoint(Engine& eng, const std::string& preferred_label) {
     if (!opts.enabled || opts.max_checkpoints <= 0) return;
     if ((int)kv_ids.size() < opts.min_checkpoint_tokens || (int)kv_ids.size() != eng.pos()) return;
-    for (const auto& ck_item : checkpoints) {
-        if (ck_item.ids.size() == kv_ids.size()) return;
+
+    // Check if an existing stateful ancestor on this exact branch is closer than checkpoint_stride
+    RadixNode* deepest = trie_find_deepest_state(kv_ids, kv_ids.size());
+    if (deepest) {
+        if (deepest->depth == kv_ids.size()) return;
+        if (kv_ids.size() < deepest->depth + (size_t)std::max(1, opts.checkpoint_stride)) return;
     }
-    if (!checkpoints.empty() &&
-        kv_ids.size() < checkpoints.back().ids.size() + (size_t)std::max(1, opts.checkpoint_stride)) {
-        return;
+
+    // Enforce max_checkpoints via LRU leaf-first eviction
+    if ((int)stateful_node_count() >= opts.max_checkpoints) {
+        evict_ram_checkpoints((size_t)(opts.max_checkpoints - 1), false);
     }
-    while ((int)checkpoints.size() >= opts.max_checkpoints) {
-        size_t start_idx = (!checkpoints.empty() && checkpoints[0].label == "root" && checkpoints.size() > 1) ? 1 : 0;
-        size_t evict_idx = start_idx;
-        u64 oldest = checkpoints[start_idx].last_used;
-        for (size_t i = start_idx + 1; i < checkpoints.size(); ++i) {
-            if (checkpoints[i].last_used < oldest) {
-                oldest = checkpoints[i].last_used;
-                evict_idx = i;
-            }
-        }
-        checkpoints.erase(checkpoints.begin() + (ptrdiff_t)evict_idx);
-    }
-    StateCheckpoint sc;
-    sc.ids = kv_ids;
-    eng.state_save(sc.state);
-    sc.hits = 0;
-    sc.last_used = ++ckpt_clock;
+
+    const bool first_ckpt = (stateful_node_count() == 0);
+    RadixNode* node = trie_insert_path(kv_ids);
+    eng.state_save(node->state);
+    node->hits = 0;
+    node->last_used = ++ckpt_clock;
     if (!preferred_label.empty()) {
-        sc.label = preferred_label;
-    } else if (checkpoints.empty()) {
-        sc.label = "root";
+        node->label = preferred_label;
+    } else if (first_ckpt) {
+        node->label = "root";
     } else {
-        sc.label = "turn-" + std::to_string(turn_seq);
+        node->label = "turn-" + std::to_string(turn_seq);
     }
-    auto it = std::lower_bound(checkpoints.begin(), checkpoints.end(), sc.ids.size(),
-                               [](const StateCheckpoint& a, size_t sz) { return a.ids.size() < sz; });
-    checkpoints.insert(it, std::move(sc));
 }
 
 size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
@@ -384,47 +572,44 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
         last_mode = mode_out;
         return 0;
     }
-    // Tier 2: exact live prefix
-    if (!kv_ids.empty()) {
-        size_t lim = std::min(kv_ids.size(), ids.size());
-        size_t common = 0;
-        while (common < lim && kv_ids[common] == ids[common]) common++;
-        if (common == ids.size()) common = ids.size() - 1;
-        if (common > 0 && common == kv_ids.size() && (int)common == eng.pos()) {
+
+    // Compute longest common prefix with live engine attention KV cache
+    size_t live_common = 0;
+    if (!kv_ids.empty() && (int)kv_ids.size() == eng.pos()) {
+        const size_t lim = std::min(kv_ids.size(), ids.size());
+        while (live_common < lim && kv_ids[live_common] == ids[live_common]) live_common++;
+        if (live_common == ids.size()) live_common = ids.size() - 1;
+        // Tier 2: exact live prefix (live KV is a strict prefix of incoming prompt)
+        if (live_common > 0 && live_common == kv_ids.size()) {
             mode_out = "exact-prefix";
             last_mode = mode_out;
-            return common;
+            return live_common;
         }
     }
-    // Tier 3: radix state checkpoint rewind (deepest matching checkpoint)
-    int best_idx = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < checkpoints.size(); ++i) {
-        const auto& ck_item = checkpoints[i];
-        size_t clen = ck_item.ids.size();
-        if (clen > 0 && clen < ids.size() && (int)clen <= eng.pos() && clen > best_len) {
-            if (std::equal(ck_item.ids.begin(), ck_item.ids.end(), ids.begin())) {
-                best_len = clen;
-                best_idx = (int)i;
+
+    // Tier 3: Multi-Branch Radix Trie rewind (deepest stateful node along the shared live KV prefix!)
+    // Sibling branches in the trie are preserved intact (never pruned on rewind).
+    const size_t max_rewind = std::min(live_common, ids.size() > 0 ? ids.size() - 1 : 0);
+    if (max_rewind > 0) {
+        if (RadixNode* best = trie_find_deepest_state(ids, max_rewind)) {
+            // If current live branch is deep & worth preserving on NVMe before rewinding, spill it first!
+            if (opts.disk_spillover && !disk_dir_.empty() &&
+                (int)kv_ids.size() >= opts.disk_min_tokens &&
+                kv_ids.size() > best->depth + (size_t)opts.checkpoint_stride) {
+                spill_live_to_disk(eng);
             }
+            eng.rewind(best->state, (int)best->depth);
+            if (dflash) dflash->rewind((int)best->depth);
+            trie_reconstruct_ids(best, kv_ids);
+            best->hits++;
+            best->last_used = ++ckpt_clock;
+            mode_out = "radix-rewind";
+            last_mode = mode_out;
+            return best->depth;
         }
     }
-    if (best_idx >= 0) {
-        auto& ck_item = checkpoints[(size_t)best_idx];
-        eng.rewind(ck_item.state, (int)ck_item.ids.size());
-        if (dflash) dflash->rewind((int)ck_item.ids.size());
-        kv_ids = ck_item.ids;
-        ck_item.hits++;
-        ck_item.last_used = ++ckpt_clock;
-        size_t kept_len = ck_item.ids.size();
-        while (!checkpoints.empty() && checkpoints.back().ids.size() > kept_len) {
-            checkpoints.pop_back();
-        }
-        mode_out = "radix-rewind";
-        last_mode = mode_out;
-        return kept_len;
-    }
-    // Tier 3.5: NVMe Radix session spillover restore (before cold-reset!)
+
+    // Tier 3.5: NVMe Radix session spillover restore (restores BOTH GDP state AND full attention KV for diverged branches!)
     if (opts.disk_spillover && !disk_dir_.empty() && !disk_entries_.empty() && ck_) {
         int best_disk = -1;
         size_t best_dlen = 0;
@@ -440,11 +625,9 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
         }
         if (best_disk >= 0) {
             const u64 target_hash = disk_entries_[(size_t)best_disk].prefix_hash;
-            // Spill current live conversation first so switching back stays warm on NVMe!
             if ((int)kv_ids.size() >= opts.disk_min_tokens && (int)kv_ids.size() == eng.pos()) {
                 spill_live_to_disk(eng);
             }
-            // Re-find target_hash in case spill_live_to_disk mutated disk_entries_
             int idx = -1;
             for (size_t i = 0; i < disk_entries_.size(); ++i) {
                 if (disk_entries_[i].prefix_hash == target_hash) { idx = (int)i; break; }
@@ -464,16 +647,16 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
                     if (dflash) dflash->reset();
                     if (eng.kv_stats().handovers == ho0) eng.regrow_slab();
                     kv_ids = disk_entries_[(size_t)idx].ids;
-                    checkpoints.clear();
                     last_conv.eos = false;
                     disk_entries_[(size_t)idx].last_used = ++disk_clock_;
                     disk_hits_++;
                     save_disk_index();
+                    // Re-anchor this restored branch in the RAM Radix Trie
+                    save_checkpoint(eng, "nvme-" + std::to_string(turn_seq));
                     mode_out = "nvme-radix";
                     last_mode = mode_out;
                     return kv_ids.size();
                 } else {
-                    // Stale/corrupt or mismatched KV mode: remove entry cleanly
                     (void)unlink(p.c_str());
                     if (disk_used_bytes_ >= disk_entries_[(size_t)idx].bytes)
                         disk_used_bytes_ -= disk_entries_[(size_t)idx].bytes;
@@ -535,14 +718,19 @@ void RadixCache::record_turn(const Engine& eng, const std::vector<ChatMessage>& 
 }
 
 std::vector<RadixCkptInfo> RadixCache::snapshot() const {
+    std::vector<const RadixNode*> nodes;
+    trie_collect_stateful(root_.get(), nodes);
+    std::sort(nodes.begin(), nodes.end(), [](const RadixNode* a, const RadixNode* b) {
+        return a->depth < b->depth;
+    });
     std::vector<RadixCkptInfo> out;
-    out.reserve(checkpoints.size());
-    for (const auto& ck_item : checkpoints) {
+    out.reserve(nodes.size());
+    for (const RadixNode* n : nodes) {
         RadixCkptInfo ci;
-        ci.pos = (int)ck_item.ids.size();
-        ci.hits = ck_item.hits;
-        ci.label = ck_item.label;
-        ci.mb = (double)(ck_item.state.size() * sizeof(f32)) / (1024.0 * 1024.0);
+        ci.pos = (int)n->depth;
+        ci.hits = n->hits;
+        ci.label = n->label;
+        ci.mb = (double)(n->state.size() * sizeof(f32)) / (1024.0 * 1024.0);
         out.push_back(std::move(ci));
     }
     return out;

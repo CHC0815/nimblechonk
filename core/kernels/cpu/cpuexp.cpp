@@ -224,6 +224,19 @@ void CpuExperts::evaluate_pair_start(const f32* r0, const f32* r1, const u8* con
     }
     started_ = true;
 }
+void CpuExperts::evaluate_batch_start(const f32* const* rs, int B, const u8* const* records, const ek::AltKernel* ak, int n, f32* const* y) {
+    if (n < 1 || B < 1 || B > 8) die("CpuExperts::evaluate_batch_start: n=%d B=%d", n, B);
+    if (started_) die("CpuExperts::evaluate_batch_start: the previous start was not joined");
+    if (fast_) {
+        if (ak && !impl_->use_avx512) die("CpuExperts::evaluate_batch_start: the second record layout needs the AVX-512 kernel");
+        if (ak && impl_->ones.size() < (size_t)n) impl_->ones.assign((size_t)n, 1);
+        impl_->pool->evaluate_batch_start(rs, B, records, ak ? impl_->ones.data() : nullptr, ak, n, y);
+    } else {
+        if (ak) die("CpuExperts::evaluate_batch_start: the second record layout needs the fast kernel (Nano dimensions, AVX-512)");
+        st_rs_ = rs; st_B_ = B; st_rec_ = records; st_n_ = n; st_y_ = y;
+    }
+    started_ = true;
+}
 void CpuExperts::warm(const ek::WarmRange* r, int n) { if (fast_) impl_->pool->warm(r, n); }
 void CpuExperts::warm_stop() { if (fast_) impl_->pool->warm_stop(); }
 void CpuExperts::warm_quiesce() { if (fast_) impl_->pool->warm_quiesce(); }
@@ -235,6 +248,13 @@ void CpuExperts::evaluate_each_join() {
         ek::Stats st{};
         impl_->pool->evaluate_each_join(&st);
         last_active_ = st.active_columns;
+        return;
+    }
+    if (st_rs_) {
+        for (int k = 0; k < st_n_; k++)
+            for (int b = 0; b < st_B_; b++)
+                if (st_y_[k * st_B_ + b]) canon::eval_canonical(st_rec_[k], latent_, hidden_, clamp_, st_rs_[b], st_y_[k * st_B_ + b], impl_->h.data());
+        st_rs_ = nullptr; st_B_ = 0;
         return;
     }
     if (st_r1_) {                                        // evaluate_pair_start

@@ -65,8 +65,8 @@ struct DFlash2Config {
     bool use_selector = true;  // true: CandidateSelector::walk; false: raw top-1 argmax ablation
     int tap_mode = 0;          // 0..3 for empirical calibration
     double miss_gate = 2.5;    // auto-bypass when EMA SSD misses/tok > miss_gate (<= 0 disables)
-    int selector_top_k = 32;
-    int max_ctx_draft = 16384; // layer 4 full-attention KV cache capacity
+    int selector_top_k = 16;
+    int max_ctx_draft = 4096;  // layer 4 full-attention KV cache capacity (+48 MB VRAM for target experts!)
     int tap_cap = 4096;        // max prompt tokens captured from prefill for DFlash2 context
 };
 

@@ -63,6 +63,12 @@ size_t head2_scratch_bytes(int rows, int cap2);
 void   head2_full(const Head2Mat& m, dptr x, dptr y);
 // Batched full pass over B contiguous input rows [B, cols] -> [B, rows], reading plane H/L once per chunk (bit-identical to head2_full).
 void   head2_full_batch(const Head2Mat& m, dptr x, dptr y, int B);
+// Fast plane-H-only (8.25 bpw, L2::evict_first, high occupancy) batched logits for DFlash2 drafter top-K (cos > 0.9999; verification remains exact).
+void   head2_coarse_logits_batch(const Head2Mat& m, dptr x, dptr y, int B);
+// Batched certified two-pass selection for B rows [B, cols]: reads plane H ONCE for all B rows, then runs head2_tail per row into out[b * out_stride_bytes]. Bit-identical to B calls to head2_select.
+void   head2_select_batch(const Head2Mat& m, dptr x, int B, f32 delta, dptr U_batch, dptr part_batch,
+                          dptr scratch, int cap2, dptr out_batch, size_t out_stride_bytes, int cap);
+size_t head2_part_count(int rows);
 void   head2_select(const Head2Mat& m, dptr x, f32 delta, dptr U, dptr scratch, int cap2, dptr out, int cap);
 // Steps 2-5 of head2_select after any first pass: U = the values to select on (upper bounds for a certified result),
 // part[np] = the first pass's partial maxima (key = order-preserving value << 32 | ~row). window > 0: the threshold is

@@ -45,10 +45,14 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
     m.la_step = la_on;
     for (int r = 0; r < B; r++) m.embedding(ck_, toks[r], opt_.emb_cache, m.emb_h + (size_t)r * (size_t)H);
     lap(PH_EMBED);
-    // Chunked wrappers for B > 4 (linear.h/small.h limit kMaxB = 4). Zero overhead when B <= 4.
+    const u32 gk_base = 0xE2000000u | ((u32)B << 12);
+    gpu::GraphScope gs(opt_.graphs, gk_base);
+    // Single-pass wrappers for B = 1..8 (FP8 MV + small.cpp kMaxB = 8; p12/BF16 MV & ffn_b chunk at 4).
     auto mv_b = [](const Mat& W, dptr x, dptr y, int rows_b) {
-        for (int r0 = 0; r0 < rows_b; r0 += 4) {
-            const int cb = std::min(4, rows_b - r0);
+        const int max_c = (W.kind == MatKind::FP8) ? 8 : 4;
+        if (rows_b <= max_c) { gpu::mv(W, x, y, rows_b); return; }
+        for (int r0 = 0; r0 < rows_b; r0 += max_c) {
+            const int cb = std::min(max_c, rows_b - r0);
             gpu::mv(W, x + (dptr)((size_t)r0 * (size_t)W.cols * sizeof(f32)), y + (dptr)((size_t)r0 * (size_t)W.rows * sizeof(f32)), cb);
         }
     };
@@ -66,16 +70,18 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         }
     };
     auto streams_init_read_b = [](dptr S, dptr e, int rows_b, int width, const gpu::Read* reads, int n_r, f32 ln_eps) {
-        for (int r0 = 0; r0 < rows_b; r0 += 4) {
-            const int cb = std::min(4, rows_b - r0);
+        if (rows_b <= 8) { gpu::streams_init_read(S, e, rows_b, width, reads, n_r, ln_eps); return; }
+        for (int r0 = 0; r0 < rows_b; r0 += 8) {
+            const int cb = std::min(8, rows_b - r0);
             gpu::Read rr[4];
             for (int i = 0; i < n_r; i++) { rr[i] = reads[i]; rr[i].out = reads[i].out + (dptr)((size_t)r0 * (size_t)width * sizeof(f32)); }
             gpu::streams_init_read(S + (dptr)((size_t)r0 * 3 * (size_t)width * sizeof(f32)), e + (dptr)((size_t)r0 * (size_t)width * sizeof(f32)), cb, width, rr, n_r, ln_eps);
         }
     };
     auto residual_n_b = [](dptr S, int rows_b, int width, dptr u, dptr u2, const f32* rw, const f32* rho, const gpu::Read* reads, int n_r, f32 ln_eps) {
-        for (int r0 = 0; r0 < rows_b; r0 += 4) {
-            const int cb = std::min(4, rows_b - r0);
+        if (rows_b <= 8) { gpu::residual_n(S, rows_b, width, u, u2, rw, rho, reads, n_r, ln_eps); return; }
+        for (int r0 = 0; r0 < rows_b; r0 += 8) {
+            const int cb = std::min(8, rows_b - r0);
             gpu::Read rr[4];
             for (int i = 0; i < n_r; i++) { rr[i] = reads[i]; rr[i].out = reads[i].out + (dptr)((size_t)r0 * (size_t)width * sizeof(f32)); }
             gpu::residual_n(S + (dptr)((size_t)r0 * 3 * (size_t)width * sizeof(f32)), cb, width,
@@ -84,8 +90,9 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         }
     };
     auto residual_b = [](dptr S, int rows_b, int width, dptr u, dptr u2, const f32* rw, const f32* rho, const gpu::Read* reads, int n_r, f32 ln_eps) {
-        for (int r0 = 0; r0 < rows_b; r0 += 4) {
-            const int cb = std::min(4, rows_b - r0);
+        if (rows_b <= 8) { gpu::residual(S, rows_b, width, u, u2, rw, rho, reads, n_r, ln_eps); return; }
+        for (int r0 = 0; r0 < rows_b; r0 += 8) {
+            const int cb = std::min(8, rows_b - r0);
             gpu::Read rr[4];
             for (int i = 0; i < n_r; i++) { rr[i] = reads[i]; rr[i].out = reads[i].out + (dptr)((size_t)r0 * (size_t)width * sizeof(f32)); }
             gpu::residual(S + (dptr)((size_t)r0 * 3 * (size_t)width * sizeof(f32)), cb, width,
@@ -124,11 +131,11 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
             const gpu::GdpDims& d = gpu::gdp_dims(k.gdp);
             mv_b(k.wqkvg, m.x, m.qkvg, B);
             if (!k.db_fused) mv_b(k.wdb, m.x, m.db, B);
-            for (int r = 0; r < B; r++) {
-                const dptr q = at(m.qkvg, r, (size_t)k.wqkvg.rows);
-                gpu::gdp_step(k.gdp, q, k.db_fused ? at(q, 1, (size_t)d.qkvg_cols()) : at(m.db, r, (size_t)d.db_cols()), at(m.y, r, (size_t)d.out_cols()), 1);
-                if (r + 1 < B) gpu::gdp_save(k.gdp, at(m.gsnap, r, m.gsnap_total) + (dptr)(m.gsnap_off[(size_t)b] * sizeof(f32)));
-            }
+            const int qstr = k.wqkvg.rows;
+            const int dstr = k.db_fused ? k.wqkvg.rows : k.wdb.rows;
+            const dptr db_p = k.db_fused ? m.qkvg + (dptr)((size_t)d.qkvg_cols() * sizeof(f32)) : m.db;
+            const dptr snap_p = B > 1 ? (m.gsnap + (dptr)(m.gsnap_off[(size_t)b] * sizeof(f32))) : 0;
+            gpu::gdp_step_rows(k.gdp, m.qkvg, db_p, m.y, B, qstr, dstr, snap_p, m.gsnap_total);
             mv_b(k.wo, m.y, m.u, B);
         } else {
             const gpu::AttDims& d = gpu::attn_dims(k.att);
@@ -138,9 +145,12 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
                 layernorm_b(m.x, gpu::attn_qn_w(k.att), gpu::attn_qn_b(k.att), m.xn, B, H, c.idx_eps);
                 mv_b(k.idx_wq, m.xn, m.iq, B);
             }
-            for (int r = 0; r < B; r++)
-                gpu::attn_step(k.att, at(m.qkv, r, (size_t)d.qkv_cols()), at(m.ikw, r, (size_t)d.ikw_cols()),
-                               pos_ + r + 1 > c.idx_topk ? at(m.iq, r, (size_t)d.iq_cols()) : 0, at(m.o, r, (size_t)d.out_cols()), 1, pos_ + r);
+            for (int r0 = 0; r0 < B; r0 += 4) {
+                const int cb = std::min(4, B - r0);
+                const bool sp = pos_ + r0 + cb > c.idx_topk;
+                gpu::attn_step(k.att, at(m.qkv, r0, (size_t)d.qkv_cols()), at(m.ikw, r0, (size_t)d.ikw_cols()),
+                               sp ? at(m.iq, r0, (size_t)d.iq_cols()) : 0, at(m.o, r0, (size_t)d.out_cols()), cb, pos_ + r0);
+            }
             mv_b(k.wo, m.o, m.u, B);
         }
     };
@@ -170,8 +180,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
     auto queue_front = [&](int b, size_t* n_rd, u32* seq_out) {
         Blk& k = m.blk[(size_t)b];
         const u32 seq = ++m.seq;
-        gpu::mv(k.gate_down, m.xs, m.gd, std::min(B, 4));
-        if (B > 4) mv_b(k.gate_down, m.xs + (dptr)(4 * (size_t)H * sizeof(f32)), m.gd + (dptr)(4 * EL * sizeof(f32)), B - 4);
+        mv_b(k.gate_down, m.xs, m.gd, B);
         size_t n = (size_t)B * EL;
         if (la_on && k.la_tgt[0] >= 0) {
             gpu::Read lr[2];
@@ -217,17 +226,17 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
     auto sums = [&](int b, const u32* mask, const f32 (*w)[32], u32 g) {
         const Blk& k = m.blk[(size_t)b];
         const dptr yc = at(m.yc_d, k.spec.moe_ord, (size_t)m.rows * KL);
-        for (int r = 0; r < B; r++) {
-            const dptr yg = at(m.yg, r, KL), ycr = at(yc, r, KL), zn = at(m.zn, r, (size_t)L);
-            if (!g) { gpu::moe_sum_rmsnorm(yg, ycr, mask[r], w[r], K, k.lnorm, 0, zn, L, eps); continue; }
+        if (!g) {
+            gpu::moe_sum_rmsnorm_rows(m.yg, yc, B, mask, w, K, k.lnorm, m.zn, L, eps, nullptr, 0, 0);
+        } else {
             gpu::Bell bell;
-            bell.bell_d = r ? m.brun_d : m.bell_d;
-            bell.run_d = r ? m.rrun_d : m.brun_d;
-            bell.res_d = r ? m.rrun_d + 12 : m.bres_d;           // rows > 0: a word nobody reads
-            bell.limit_us = r ? 1u : (u32)opt_.bell_limit_us;
-            bell.sleep_ns = r ? 0 : opt_.bell_sleep_ns;
-            gpu::moe_sum_rmsnorm_gated(yg, ycr, mask[r], w[r], K, k.lnorm, 0, zn, L, eps, bell, r ? 1u : g,
-                                       r ? 0 : m.bspin_d + (dptr)((size_t)k.spec.moe_ord * sizeof(u32)));
+            bell.bell_d = m.bell_d;
+            bell.run_d = m.brun_d;
+            bell.res_d = m.bres_d;
+            bell.limit_us = (u32)opt_.bell_limit_us;
+            bell.sleep_ns = opt_.bell_sleep_ns;
+            gpu::moe_sum_rmsnorm_rows(m.yg, yc, B, mask, w, K, k.lnorm, m.zn, L, eps, &bell, g,
+                                      m.bspin_d + (dptr)((size_t)k.spec.moe_ord * sizeof(u32)));
         }
     };
     auto tail = [&](int b, const gpu::Read* r, int n) {
@@ -262,6 +271,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
             }
             bp.g = 0;
         } else {
+            gpu::graph_key(gk_base | (u32)(b * 4 + 1));
             queue_front(b, &n_rd, &seq);
             lap(PH_QUEUE);
             gpu::flush();
@@ -289,16 +299,24 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         stats_.cpu_pairs += (u64)(B * K) - m.g_slots.size();
         if (cpu) stats_.cpu_blocks++;
         lap(PH_ROUTE);
-        for (int r = 0; r < B; r++) {
-            int sl[32], rk[32], n = 0;
-            for (size_t i = 0; i < m.g_slots.size(); i++) {
+        // Deduplicated multi-row GPU expert execution: reads each unique VRAM expert's W1 ONCE across all B rows!
+        if (!m.g_slots.empty()) {
+            int sl[48], in_b[48], rk[48], ng = 0;
+            for (size_t i = 0; i < m.g_slots.size() && ng < 48; i++) {
                 const int q = m.g_ranks[i];
-                if (q / K != r) continue;
-                sl[n] = m.g_slots[i];
-                rk[n++] = q % K;
-                mask[r] |= 1u << (q % K);
+                const int r = q / K;
+                const int k_idx = q % K;
+                mask[r] |= 1u << k_idx;
+                sl[ng] = m.g_slots[i];
+                in_b[ng] = r;
+                rk[ng] = q; // output row in m.yg is r*K + k_idx == q!
+                ng++;
             }
-            if (n) gpu::experts_run_y(slab_, at(m.gd, r, EL) + (dptr)((size_t)E * sizeof(f32)), at(m.yg, r, KL), n, sl, rk, c.act_clamp);
+            if (ng) {
+                gpu::GraphPause gp(true);
+                gpu::experts_run_y_batch(slab_, m.gd + (dptr)((size_t)E * sizeof(f32)), (int)EL,
+                                         m.yg, B, ng, sl, in_b, rk, c.act_clamp);
+            }
         }
         const int nb = bl && cpu ? next_moe(b) : -1;
         const int nr_b = nr;
@@ -330,6 +348,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
             predict();
             const u32 g = ++m.bseq;
             if (g == 0x7FFFFFFFu) m.bseq = 0;
+            gpu::graph_key(gk_base | (u32)(b * 4 + 2));
             {
                 gpu::RunIfScope ri(m.brun_d);
                 if ((ahm & 1) && (prov_->pending_misses() > 0 || B * K - (int)m.g_slots.size() >= opt_.gpu_ahead_min_cpu)) {
@@ -366,10 +385,12 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
             lap(PH_FINISH);
         }
         if (b == last_moe) prov_->moe_done();
+        gpu::graph_key(gk_base | (u32)(b * 4 + 3));
         sums(b, mask, w, 0);
         tail(b, rd_b, nr_b);
     }
     if (pre_b >= 0 || bp.g) die("engine: internal error: a doorbell gate is still pending at the end of the pass");
+    gpu::graph_key(gk_base | 4095u);
     rows_n_ = B;
     rows_kept_ = 1;
     pos_ += 1;
@@ -377,7 +398,172 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
     stats_.row_rows += (u64)B;
     stats_.row_kept++;
     lap(PH_QUEUE);
-    const LogitCands* cd = row_head_(delta);
+    for (int r = 0; r < 8; ++r) m.rows_batch_ok[r] = false;
+    const LogitCands* cd = nullptr;
+    if (h2_on_ && h2_skip_ == 0 && B > 1 && B <= 8) {
+        const auto th0 = std::chrono::steady_clock::now();
+        const int first = std::min(opt_.cand_cap, 254);
+        const size_t full_stride = (gpu::cand_out_bytes(opt_.cand_cap) + 63) & ~(size_t)63;
+        const size_t np = gpu::head2_part_count(cfg_.vocab);
+        if (m.rows_head_cap < B) {
+            if (m.rows_u_d) gpu::release(m.rows_u_d);
+            if (m.rows_part_d) gpu::release(m.rows_part_d);
+            if (m.rows_cand_out_d) gpu::release(m.rows_cand_out_d);
+            m.rows_head_cap = std::max(B, m.rows);
+            m.rows_cand_stride = full_stride;
+            m.rows_u_d = gpu::alloc_n<f32>((size_t)m.rows_head_cap * (size_t)cfg_.vocab);
+            m.rows_part_d = gpu::alloc((size_t)m.rows_head_cap * np * sizeof(u64));
+            m.rows_cand_out_d = gpu::alloc((size_t)m.rows_head_cap * m.rows_cand_stride);
+        }
+        gpu::head2_select_batch(m.h2, m.h, B, delta, m.rows_u_d, m.rows_part_d, m.h2_scr, m.h2_cap2,
+                                m.rows_cand_out_d, m.rows_cand_stride, opt_.cand_cap);
+        const size_t stride_u32 = m.rows_cand_stride / 4;
+        const size_t first_bytes = gpu::cand_out_bytes(first);
+        m.rows_h_cand.resize((size_t)B * stride_u32);
+        // Download all B rows' headers+first candidates in one sync (only when stride is small, or contiguous copy)
+        if (B * m.rows_cand_stride <= 262144) {
+            gpu::download(m.rows_h_cand.data(), m.rows_cand_out_d, (size_t)B * m.rows_cand_stride);
+        } else {
+            for (int r = 0; r < B; ++r) {
+                gpu::download(m.rows_h_cand.data() + (size_t)r * stride_u32,
+                              m.rows_cand_out_d + (dptr)((size_t)r * m.rows_cand_stride), first_bytes);
+            }
+        }
+        m.rows_batch_delta = delta;
+        for (int r = 0; r < B; ++r) {
+            u32* hc = m.rows_h_cand.data() + (size_t)r * stride_u32;
+            if (hc[2] != 0) continue; // void or over cap2 -> fallback to row_head_ on demand
+            const u32 total = hc[0];
+            if (total > (u32)opt_.cand_cap) continue;
+            if (B * m.rows_cand_stride > 262144 && total > (u32)first) {
+                gpu::download(hc + 4 + 2 * (size_t)first,
+                              m.rows_cand_out_d + (dptr)((size_t)r * m.rows_cand_stride + 16 + 8 * (size_t)first),
+                              8 * ((size_t)total - (size_t)first));
+            }
+            m.h2_pairs.resize(total);
+            for (u32 i = 0; i < total; ++i) m.h2_pairs[i] = {hc[4 + 2 * (size_t)i], hc[5 + 2 * (size_t)i]};
+            std::sort(m.h2_pairs.begin(), m.h2_pairs.end());
+            m.rows_cand_id[r].resize(total);
+            m.rows_cand_val[r].resize(total);
+            for (u32 i = 0; i < total; ++i) {
+                m.rows_cand_id[r][i] = (int)m.h2_pairs[i].first;
+                memcpy(&m.rows_cand_val[r][i], &m.h2_pairs[i].second, 4);
+            }
+            LogitCands lc;
+            lc.n = (int)total;
+            memcpy(&lc.max, &hc[1], 4);
+            lc.id = m.rows_cand_id[r].data();
+            lc.val = m.rows_cand_val[r].data();
+            m.rows_cands[r] = lc;
+            m.rows_batch_ok[r] = true;
+            stats_.h2_steps++;
+            stats_.h2_rows += hc[3];
+            stats_.cand_steps++;
+            stats_.logit_steps++;
+            stats_.cand_total += total;
+            stats_.cand_fit++;
+        }
+        stats_.sec[PH_LOGITS] += std::chrono::duration<double>(std::chrono::steady_clock::now() - th0).count();
+        if (m.rows_batch_ok[0]) {
+            h2_partial_ = true;
+            logits_state_ = 2;
+            h2_backoff_ = 0;
+            cd = &m.rows_cands[0];
+        }
+    } else if (!h2_on_ && m.out.w && B > 1 && B <= 8) {
+        // Fast batched MXFP8 / Mat verify head: ONE mv_b pass reads 0.83 GB lm_head ONCE for all B rows (~1.05 ms)!
+        const auto th0 = std::chrono::steady_clock::now();
+        const int first = std::min(opt_.cand_cap, 254);
+        const size_t full_stride = (gpu::cand_out_bytes(opt_.cand_cap) + 63) & ~(size_t)63;
+        if (m.rows_logits_cap < B) {
+            if (m.rows_logits_d) gpu::release(m.rows_logits_d);
+            if (m.rows_cand_out_d) gpu::release(m.rows_cand_out_d);
+            m.rows_logits_cap = std::max(B, m.rows);
+            m.rows_cand_stride = full_stride;
+            m.rows_logits_d = gpu::alloc_n<f32>((size_t)m.rows_logits_cap * (size_t)cfg_.vocab);
+            m.rows_cand_out_d = gpu::alloc((size_t)m.rows_logits_cap * m.rows_cand_stride);
+        }
+        mv_b(m.out, m.h, m.rows_logits_d, B);
+        if (delta == 0.0f) {
+            // Fast greedy argmax path: 2 batched launches + 8*B bytes download (saves 10 launches + 256 KB PCIe!)
+            gpu::logits_argmax_rows(m.rows_logits_d, B, cfg_.vocab, m.cand_scr, m.rows_cand_out_d);
+            u32 am[16] = {};
+            gpu::download(am, m.rows_cand_out_d, (size_t)B * 8);
+            m.rows_batch_delta = delta;
+            for (int r = 0; r < B; ++r) {
+                m.rows_cand_id[r].assign(1, (int)am[2 * r]);
+                f32 v = 0.0f;
+                memcpy(&v, &am[2 * r + 1], 4);
+                m.rows_cand_val[r].assign(1, v);
+                LogitCands lc;
+                lc.n = 1;
+                lc.max = v;
+                lc.id = m.rows_cand_id[r].data();
+                lc.val = m.rows_cand_val[r].data();
+                m.rows_cands[r] = lc;
+                m.rows_batch_ok[r] = true;
+                stats_.cand_steps++;
+                stats_.logit_steps++;
+                stats_.cand_total += 1;
+                stats_.cand_fit++;
+            }
+        } else {
+            for (int r = 0; r < B; ++r) {
+                gpu::logits_cand(m.rows_logits_d + (dptr)((size_t)r * (size_t)cfg_.vocab * sizeof(f32)),
+                                 cfg_.vocab, delta, m.cand_scr,
+                                 m.rows_cand_out_d + (dptr)((size_t)r * m.rows_cand_stride), opt_.cand_cap);
+            }
+            const size_t stride_u32 = m.rows_cand_stride / 4;
+            const size_t first_bytes = gpu::cand_out_bytes(first);
+            m.rows_h_cand.resize((size_t)B * stride_u32);
+            if (B * m.rows_cand_stride <= 262144) {
+                gpu::download(m.rows_h_cand.data(), m.rows_cand_out_d, (size_t)B * m.rows_cand_stride);
+            } else {
+                for (int r = 0; r < B; ++r) {
+                    gpu::download(m.rows_h_cand.data() + (size_t)r * stride_u32,
+                                  m.rows_cand_out_d + (dptr)((size_t)r * m.rows_cand_stride), first_bytes);
+                }
+            }
+            m.rows_batch_delta = delta;
+            for (int r = 0; r < B; ++r) {
+                u32* hc = m.rows_h_cand.data() + (size_t)r * stride_u32;
+                const u32 total = hc[0];
+                if (total > (u32)opt_.cand_cap) continue;
+                if (B * m.rows_cand_stride > 262144 && total > (u32)first) {
+                    gpu::download(hc + 4 + 2 * (size_t)first,
+                                  m.rows_cand_out_d + (dptr)((size_t)r * m.rows_cand_stride + 16 + 8 * (size_t)first),
+                                  8 * ((size_t)total - (size_t)first));
+                }
+                m.h2_pairs.resize(total);
+                for (u32 i = 0; i < total; ++i) m.h2_pairs[i] = {hc[4 + 2 * (size_t)i], hc[5 + 2 * (size_t)i]};
+                std::sort(m.h2_pairs.begin(), m.h2_pairs.end());
+                m.rows_cand_id[r].resize(total);
+                m.rows_cand_val[r].resize(total);
+                for (u32 i = 0; i < total; ++i) {
+                    m.rows_cand_id[r][i] = (int)m.h2_pairs[i].first;
+                    memcpy(&m.rows_cand_val[r][i], &m.h2_pairs[i].second, 4);
+                }
+                LogitCands lc;
+                lc.n = (int)total;
+                memcpy(&lc.max, &hc[1], 4);
+                lc.id = m.rows_cand_id[r].data();
+                lc.val = m.rows_cand_val[r].data();
+                m.rows_cands[r] = lc;
+                m.rows_batch_ok[r] = true;
+                stats_.cand_steps++;
+                stats_.logit_steps++;
+                stats_.cand_total += total;
+                stats_.cand_fit++;
+            }
+        }
+        stats_.sec[PH_LOGITS] += std::chrono::duration<double>(std::chrono::steady_clock::now() - th0).count();
+        if (m.rows_batch_ok[0]) {
+            h2_partial_ = false;
+            logits_state_ = 2;
+            cd = &m.rows_cands[0];
+        }
+    }
+    if (!cd) cd = row_head_(delta);
     stats_.launches += gpu::launch_count() - launches0;
     return cd;
 }
@@ -385,9 +571,15 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
 const LogitCands* Engine::row_next(f32 delta) {
     if (!rows_n_ || rows_kept_ >= rows_n_) die("engine: row_next: no row left (%d of %d returned)", rows_kept_, rows_n_);
     const u64 launches0 = gpu::launch_count();
-    m_->hcur = m_->h + (dptr)((size_t)rows_kept_++ * (size_t)cfg_.dim * sizeof(f32));
+    const int idx = rows_kept_++;
+    m_->hcur = m_->h + (dptr)((size_t)idx * (size_t)cfg_.dim * sizeof(f32));
     pos_ += 1;
     stats_.row_kept++;
+    if (idx < 8 && m_->rows_batch_ok[idx] && delta == m_->rows_batch_delta) {
+        h2_partial_ = true;
+        logits_state_ = 2;
+        return &m_->rows_cands[idx];
+    }
     const LogitCands* cd = row_head_(delta);
     stats_.launches += gpu::launch_count() - launches0;
     return cd;

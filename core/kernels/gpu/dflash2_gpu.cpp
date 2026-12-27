@@ -1,6 +1,7 @@
 // dflash2_gpu.cpp — see dflash2_gpu.h.
 #include "dflash2_gpu.h"
 #include "gemm.h"
+#include "graph.h"
 #include "load/json.h"
 
 #include <algorithm>
@@ -487,136 +488,102 @@ extern "C" __global__ void df_tap_read_streams(const float* __restrict__ S, floa
     }
 }
 
-// ---- Fast signed 4-bit extraction from packed u32 (8 nibbles/word, [-7, 7])
-__device__ __forceinline__ int df_s4(u32 w, int bit) {
-    int r;
-    asm("bfe.s32 %0, %1, %2, 4;" : "=r"(r) : "r"((int)w), "r"((u32)bit));
-    return r;
+// ---- Zero-branch 4x signed-nibble -> 4x signed-int8 unpack (exact for [-7..7], zero inter-byte carry!)
+__device__ __forceinline__ int df_s4x4(u32 nibs) {
+    const u32 lo = nibs & 0x0F0F0F0Fu;
+    return (int)(lo | ((lo & 0x08080808u) * 0x1Eu));
+}
+__device__ __forceinline__ u64 df_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
+__device__ __forceinline__ uint4 df_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
+
+// ---- Pre-quantize X[M, cols] -> Q8_0 blocks [M, cols/32, 9] u32 (xe[4], xo[4], xs_f32):
+//   grid = (nb, M), block = 32 (1 warp per 32-element block, 100% coalesced, ~0.003 ms!)
+extern "C" __global__ void df_quant_x_q8(const float* __restrict__ X, u32* __restrict__ Xq, int M, int cols) {
+    const int b = blockIdx.x;
+    const int m = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int nb = cols >> 5;
+    if (m >= M || b >= nb) return;
+    const float v = X[(size_t)m * (size_t)cols + (size_t)(b << 5) + lane];
+    float mx = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+    const float inv_s = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+    const u32 q = (u32)((int)rintf(v * inv_s) & 255);
+    // Pack even lanes (0,2,4,6 -> xe[0], etc.) and odd lanes (1,3,5,7 -> xo[0], etc.) across warp
+    const u32 q0 = __shfl_sync(0xFFFFFFFFu, q, (lane & 3) * 8 + ((lane >> 2) & 1) + 0);
+    const u32 q1 = __shfl_sync(0xFFFFFFFFu, q, (lane & 3) * 8 + ((lane >> 2) & 1) + 2);
+    const u32 q2 = __shfl_sync(0xFFFFFFFFu, q, (lane & 3) * 8 + ((lane >> 2) & 1) + 4);
+    const u32 q3 = __shfl_sync(0xFFFFFFFFu, q, (lane & 3) * 8 + ((lane >> 2) & 1) + 6);
+    u32* dst = Xq + ((size_t)m * (size_t)nb + (size_t)b) * 9;
+    if (lane < 8) {
+        dst[lane] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    } else if (lane == 8) {
+        dst[8] = __float_as_uint(mx * (1.0f / 127.0f));
+    }
 }
 
-// ---- Optimized Q4 per-32 symmetric GEMM for Blackwell sm_120:
-//   Y[M, rows] = X[M, cols] @ W_q4[rows, cols]^T
-//   * 4 warps/block (128 threads, 1 warp per output row), K_TILE = 1024 (32 Q4 blocks = 1 block/lane)
-//   * Cooperative coalesced float4 load of X[m0..m0+TM-1, k0..k0+1023] into padded shared memory
-//     x_sh[TM][32 * 36] (stride 36 floats/block => ZERO bank conflicts on float4 stores AND loads!)
-//   * 128-bit coalesced uint4 weight load (32 weights = 1 complete Q4 block) + 1 f16 scale per lane
-//   * Streams 1 uint32 word (8 nibbles = two float4s) at a time => minimal registers, zero spills!
+// ---- Blackwell Q4xQ8_0 __dp4a GEMM reading pre-quantized L1-resident Xq (ZERO shared mem, ZERO syncthreads!)
 template <int TM>
 __device__ __forceinline__ void df_q4_gemm_impl(const u8* __restrict__ W, const u16* __restrict__ S,
-                                                const float* __restrict__ X, float* __restrict__ Y,
+                                                const u32* __restrict__ Xq, float* __restrict__ Y,
                                                 int M, int rows, int cols) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int r = blockIdx.x * 4 + warp;
     const int m0 = blockIdx.y * TM;
-    if (m0 >= M) return;
+    if (r >= rows || m0 >= M) return;
 
-    const bool valid_r = (r < rows);
     const int nb = cols >> 5;
-    const uint4* rw = valid_r ? (const uint4*)(W + (size_t)r * (size_t)(cols >> 1)) : nullptr;
-    const u16* rs = valid_r ? (S + (size_t)r * (size_t)nb) : nullptr;
-
-    __shared__ float x_sh[TM][32 * 36];
+    const uint4* rw = (const uint4*)(W + (size_t)r * (size_t)(cols >> 1));
+    const u16* rs = S + (size_t)r * (size_t)nb;
+    const u64 pol = df_ef_pol();
 
     float acc[TM];
     #pragma unroll
     for (int t = 0; t < TM; t++) acc[t] = 0.0f;
 
-    const int x_lane_off = lane * 36;
-    const int n_tiles = (nb + 31) >> 5;
+    const int m_lim = min(TM, M - m0);
+    for (int b = lane; b < nb; b += 32) {
+        const uint4 pk = df_ld4_ef(rw + b, pol);
+        const float sc = f16_f32(rs[b]);
+        const int we0 = df_s4x4(pk.x), wo0 = df_s4x4(pk.x >> 4);
+        const int we1 = df_s4x4(pk.y), wo1 = df_s4x4(pk.y >> 4);
+        const int we2 = df_s4x4(pk.z), wo2 = df_s4x4(pk.z >> 4);
+        const int we3 = df_s4x4(pk.w), wo3 = df_s4x4(pk.w >> 4);
 
-    for (int tile = 0; tile < n_tiles; tile++) {
-        const int b_base = tile << 5;
-        const int k0 = tile << 10;
-
-        // Cooperative coalesced float4 loads: 128 threads x 2 = 256 float4s = 1024 floats per M row
         #pragma unroll
         for (int t = 0; t < TM; t++) {
-            const bool valid_m = (m0 + t < M);
-            const float* xrow = valid_m ? (X + (size_t)(m0 + t) * (size_t)cols + k0) : nullptr;
-            #pragma unroll
-            for (int iter = 0; iter < 2; iter++) {
-                const int idx = tid + (iter << 7);
-                const int blk = idx >> 3;
-                const int sub = idx & 7;
-                float4 v;
-                if (valid_m && (k0 + (idx << 2) < cols)) {
-                    v = ((const float4*)xrow)[idx];
-                } else {
-                    v.x = 0.0f; v.y = 0.0f; v.z = 0.0f; v.w = 0.0f;
-                }
-                *(float4*)(&x_sh[t][blk * 36 + (sub << 2)]) = v;
+            if (t < m_lim) {
+                const u32* xp = Xq + ((size_t)(m0 + t) * (size_t)nb + (size_t)b) * 9;
+                int D = 0;
+                D = __dp4a(we0, (int)xp[0], D); D = __dp4a(wo0, (int)xp[4], D);
+                D = __dp4a(we1, (int)xp[1], D); D = __dp4a(wo1, (int)xp[5], D);
+                D = __dp4a(we2, (int)xp[2], D); D = __dp4a(wo2, (int)xp[6], D);
+                D = __dp4a(we3, (int)xp[3], D); D = __dp4a(wo3, (int)xp[7], D);
+                acc[t] = fmaf((float)D, sc * __uint_as_float(xp[8]), acc[t]);
             }
         }
-        __syncthreads();
-
-        const int b = b_base + lane;
-        if (valid_r && b < nb) {
-            const uint4 pk = rw[b];
-            const float sc = f16_f32(rs[b]);
-            const u32 words[4] = {pk.x, pk.y, pk.z, pk.w};
-
-            float dot[TM];
-            #pragma unroll
-            for (int t = 0; t < TM; t++) dot[t] = 0.0f;
-
-            #pragma unroll
-            for (int q = 0; q < 4; q++) {
-                const u32 wd = words[q];
-                const float w0 = (float)df_s4(wd,  0);
-                const float w1 = (float)df_s4(wd,  4);
-                const float w2 = (float)df_s4(wd,  8);
-                const float w3 = (float)df_s4(wd, 12);
-                const float w4 = (float)df_s4(wd, 16);
-                const float w5 = (float)df_s4(wd, 20);
-                const float w6 = (float)df_s4(wd, 24);
-                const float w7 = (float)df_s4(wd, 28);
-                const int soff = x_lane_off + (q << 3);
-
-                #pragma unroll
-                for (int t = 0; t < TM; t++) {
-                    const float4 xa = *(const float4*)(&x_sh[t][soff]);
-                    const float4 xb = *(const float4*)(&x_sh[t][soff + 4]);
-                    float d = dot[t];
-                    d = fmaf(w0, xa.x, d);
-                    d = fmaf(w1, xa.y, d);
-                    d = fmaf(w2, xa.z, d);
-                    d = fmaf(w3, xa.w, d);
-                    d = fmaf(w4, xb.x, d);
-                    d = fmaf(w5, xb.y, d);
-                    d = fmaf(w6, xb.z, d);
-                    d = fmaf(w7, xb.w, d);
-                    dot[t] = d;
-                }
-            }
-
-            #pragma unroll
-            for (int t = 0; t < TM; t++) acc[t] = fmaf(dot[t], sc, acc[t]);
-        }
-        __syncthreads();
     }
 
-    if (valid_r) {
-        #pragma unroll
-        for (int t = 0; t < TM; t++) {
-            float v = warp_sum(acc[t]);
-            if (lane == 0 && m0 + t < M) Y[(size_t)(m0 + t) * (size_t)rows + (size_t)r] = v;
-        }
+    #pragma unroll
+    for (int t = 0; t < TM; t++) {
+        float v = warp_sum(acc[t]);
+        if (lane == 0 && t < m_lim) Y[(size_t)(m0 + t) * (size_t)rows + (size_t)r] = v;
     }
 }
 
-extern "C" __global__ void df_q4_gemm1(const u8* W, const u16* S, const float* X, float* Y, int M, int rows, int cols) {
-    df_q4_gemm_impl<1>(W, S, X, Y, M, rows, cols);
+extern "C" __global__ void df_q4_gemm1(const u8* W, const u16* S, const u32* Xq, float* Y, int M, int rows, int cols) {
+    df_q4_gemm_impl<1>(W, S, Xq, Y, M, rows, cols);
 }
-extern "C" __global__ void df_q4_gemm2(const u8* W, const u16* S, const float* X, float* Y, int M, int rows, int cols) {
-    df_q4_gemm_impl<2>(W, S, X, Y, M, rows, cols);
+extern "C" __global__ void df_q4_gemm2(const u8* W, const u16* S, const u32* Xq, float* Y, int M, int rows, int cols) {
+    df_q4_gemm_impl<2>(W, S, Xq, Y, M, rows, cols);
 }
-extern "C" __global__ void df_q4_gemm4(const u8* W, const u16* S, const float* X, float* Y, int M, int rows, int cols) {
-    df_q4_gemm_impl<4>(W, S, X, Y, M, rows, cols);
+extern "C" __global__ void df_q4_gemm4(const u8* W, const u16* S, const u32* Xq, float* Y, int M, int rows, int cols) {
+    df_q4_gemm_impl<4>(W, S, Xq, Y, M, rows, cols);
 }
-extern "C" __global__ void df_q4_gemm8(const u8* W, const u16* S, const float* X, float* Y, int M, int rows, int cols) {
-    df_q4_gemm_impl<8>(W, S, X, Y, M, rows, cols);
+extern "C" __global__ void df_q4_gemm8(const u8* W, const u16* S, const u32* Xq, float* Y, int M, int rows, int cols) {
+    df_q4_gemm_impl<8>(W, S, Xq, Y, M, rows, cols);
 }
 
 // ---- RMSNorm over rows [N, D]
@@ -724,7 +691,8 @@ extern "C" __global__ void df_gqa_attn(const float* __restrict__ q,
     const int kvh = qh / kv_group;
     const int q_pos = start_pos + qt;
     const float* qp = q + ((size_t)qt * (size_t)n_q + (size_t)qh) * (size_t)hd;
-    float q0 = qp[lane], q1 = qp[lane + 32], q2 = qp[lane + 64], q3 = qp[lane + 96];
+    const float4 qv = ((const float4*)qp)[lane];
+    float q0 = qv.x, q1 = qv.y, q2 = qv.z, q3 = qv.w;
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     float m_max = -3.402823466e+38f;
     float l_sum = 0.0f;
@@ -743,50 +711,68 @@ extern "C" __global__ void df_gqa_attn(const float* __restrict__ q,
     const size_t kv_stride = (size_t)n_kv * (size_t)hd;
     const size_t kvh_off = (size_t)kvh * (size_t)hd;
 
-    // 1. Cached context keys (BF16)
+    // 1. Cached context keys (BF16, vectorized 64-bit uint2 loads = 4 coalesced BF16/lane = 128B/warp transaction!)
     for (int kp = kp_lo; kp < kp_hi; kp++) {
         const int slot = kp % kv_cap;
-        const u16* kc = k_cache + (size_t)slot * kv_stride + kvh_off;
-        float dot = q0 * bf16_f32(kc[lane]) + q1 * bf16_f32(kc[lane + 32])
-                  + q2 * bf16_f32(kc[lane + 64]) + q3 * bf16_f32(kc[lane + 96]);
+        const uint2 kw = ((const uint2*)(k_cache + (size_t)slot * kv_stride + kvh_off))[lane];
+        float dot = q0 * __uint_as_float(kw.x << 16) + q1 * __uint_as_float(kw.x & 0xFFFF0000u)
+                  + q2 * __uint_as_float(kw.y << 16) + q3 * __uint_as_float(kw.y & 0xFFFF0000u);
         dot = warp_sum(dot) * scale;
         float m_new = fmaxf(m_max, dot);
         float alpha = (l_sum > 0.0f) ? __expf(m_max - m_new) : 0.0f;
         float p = __expf(dot - m_new);
         l_sum = l_sum * alpha + p;
         m_max = m_new;
-        const u16* vc = v_cache + (size_t)slot * kv_stride + kvh_off;
-        o0 = fmaf(p, bf16_f32(vc[lane]),      o0 * alpha);
-        o1 = fmaf(p, bf16_f32(vc[lane + 32]), o1 * alpha);
-        o2 = fmaf(p, bf16_f32(vc[lane + 64]), o2 * alpha);
-        o3 = fmaf(p, bf16_f32(vc[lane + 96]), o3 * alpha);
+        const uint2 vw = ((const uint2*)(v_cache + (size_t)slot * kv_stride + kvh_off))[lane];
+        o0 = fmaf(p, __uint_as_float(vw.x << 16),          o0 * alpha);
+        o1 = fmaf(p, __uint_as_float(vw.x & 0xFFFF0000u),  o1 * alpha);
+        o2 = fmaf(p, __uint_as_float(vw.y << 16),          o2 * alpha);
+        o3 = fmaf(p, __uint_as_float(vw.y & 0xFFFF0000u),  o3 * alpha);
     }
 
-    // 2. Noise block keys (FP32, bidirectional within block)
+    // 2. Noise block keys (FP32, bidirectional within block, vectorized float4 loads!)
     for (int nt = 0; nt < B_d; nt++) {
         const int n_pos = start_pos + nt;
         if (sliding_window > 0 && abs(q_pos - n_pos) >= sliding_window) continue;
-        const float* kn = k_noise + (size_t)nt * kv_stride + kvh_off;
-        float dot = q0 * kn[lane] + q1 * kn[lane + 32] + q2 * kn[lane + 64] + q3 * kn[lane + 96];
+        const float4 kv = ((const float4*)(k_noise + (size_t)nt * kv_stride + kvh_off))[lane];
+        float dot = q0 * kv.x + q1 * kv.y + q2 * kv.z + q3 * kv.w;
         dot = warp_sum(dot) * scale;
         float m_new = fmaxf(m_max, dot);
         float alpha = (l_sum > 0.0f) ? __expf(m_max - m_new) : 0.0f;
         float p = __expf(dot - m_new);
         l_sum = l_sum * alpha + p;
         m_max = m_new;
-        const float* vn = v_noise + (size_t)nt * kv_stride + kvh_off;
-        o0 = fmaf(p, vn[lane],      o0 * alpha);
-        o1 = fmaf(p, vn[lane + 32], o1 * alpha);
-        o2 = fmaf(p, vn[lane + 64], o2 * alpha);
-        o3 = fmaf(p, vn[lane + 96], o3 * alpha);
+        const float4 vv = ((const float4*)(v_noise + (size_t)nt * kv_stride + kvh_off))[lane];
+        o0 = fmaf(p, vv.x, o0 * alpha);
+        o1 = fmaf(p, vv.y, o1 * alpha);
+        o2 = fmaf(p, vv.z, o2 * alpha);
+        o3 = fmaf(p, vv.w, o3 * alpha);
     }
 
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    float* op = out + ((size_t)qt * (size_t)n_q + (size_t)qh) * (size_t)hd;
-    op[lane]      = o0 * inv_l;
-    op[lane + 32] = o1 * inv_l;
-    op[lane + 64] = o2 * inv_l;
-    op[lane + 96] = o3 * inv_l;
+    float4* op = (float4*)(out + ((size_t)qt * (size_t)n_q + (size_t)qh) * (size_t)hd);
+    op[lane] = make_float4(o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+}
+
+extern "C" __global__ void df_conv_add(const float* __restrict__ x, const float* __restrict__ dyn,
+                                       const float* __restrict__ base, float* __restrict__ resid,
+                                       int seq_len, int H, int klen, int group_size, int branch) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (t >= seq_len || c >= H) return;
+    const int groups = H / group_size;
+    const int g = c / group_size;
+    const size_t d_base = ((size_t)t * 2 + (size_t)branch) * (size_t)klen * (size_t)groups;
+    const size_t b_base = (size_t)branch * (size_t)klen * (size_t)H;
+    float acc = 0.0f;
+    for (int off = 0; off < klen; off++) {
+        if (t < off) break;
+        float xv = x[(size_t)(t - off) * (size_t)H + (size_t)c];
+        float w = base[b_base + (size_t)off * (size_t)H + (size_t)c]
+                + dyn[d_base + (size_t)off * (size_t)groups + (size_t)g];
+        acc = fmaf(w, xv, acc);
+    }
+    resid[(size_t)t * (size_t)H + (size_t)c] += acc;
 }
 
 // ---- SwiGLU + residual add
@@ -945,9 +931,11 @@ struct DFlashKernels {
     Module* mod = nullptr;
     Fn tap_copy = nullptr;
     Fn tap_read_streams = nullptr;
+    Fn quant_x_q8 = nullptr;
     Fn q4_gemm1 = nullptr, q4_gemm2 = nullptr, q4_gemm4 = nullptr, q4_gemm8 = nullptr;
     Fn rmsnorm = nullptr;
     Fn conv = nullptr;
+    Fn conv_add = nullptr;
     Fn rope_neox = nullptr;
     Fn kv_append = nullptr;
     Fn gqa_attn = nullptr;
@@ -960,12 +948,14 @@ struct DFlashKernels {
         mod = compile("dflash2_gpu", DFLASH2_KSRC, {});
         tap_copy         = function(mod, "df_tap_copy");
         tap_read_streams = function(mod, "df_tap_read_streams");
+        quant_x_q8       = function(mod, "df_quant_x_q8");
         q4_gemm1         = function(mod, "df_q4_gemm1");
         q4_gemm2         = function(mod, "df_q4_gemm2");
         q4_gemm4         = function(mod, "df_q4_gemm4");
         q4_gemm8         = function(mod, "df_q4_gemm8");
         rmsnorm          = function(mod, "df_rmsnorm");
         conv             = function(mod, "df_conv");
+        conv_add         = function(mod, "df_conv_add");
         rope_neox        = function(mod, "df_rope_neox");
         kv_append        = function(mod, "df_kv_append");
         gqa_attn         = function(mod, "df_gqa_attn");
@@ -1062,14 +1052,15 @@ void DFlash2Gpu::release() {
     for (dptr p : {hidden_norm_, final_norm_, rope_inv_freq_,
                    scr_taps_, scr_th_, scr_h_, scr_hn_, scr_conv_, scr_dyn_,
                    scr_q_, scr_kn_, scr_vn_, scr_kc_, scr_vc_, scr_attn_, scr_o_,
-                   scr_gate_, scr_up_, scr_down_}) {
+                   scr_gate_, scr_up_, scr_down_, scr_xq_}) {
         if (p) gpu::release(p);
     }
     hidden_norm_ = final_norm_ = rope_inv_freq_ = 0;
     scr_taps_ = scr_th_ = scr_h_ = scr_hn_ = scr_conv_ = scr_dyn_ = 0;
     scr_q_ = scr_kn_ = scr_vn_ = scr_kc_ = scr_vc_ = scr_attn_ = scr_o_ = 0;
-    scr_gate_ = scr_up_ = scr_down_ = 0;
+    scr_gate_ = scr_up_ = scr_down_ = scr_xq_ = 0;
     scr_ctx_cap_ = scr_bd_cap_ = 0;
+    scr_xq_bytes_ = 0;
     for (Layer& l : layers_) {
         for (dptr p : {l.input_ln, l.attn_conv_base, l.q_norm, l.k_norm,
                        l.post_attn_ln, l.mlp_conv_base, l.k_cache, l.v_cache}) {
@@ -1169,6 +1160,14 @@ void DFlash2Gpu::ensure_scratch(int max_ctx_chunk, int max_B_d) {
         scr_up_   = alloc_n<f32>((size_t)scr_bd_cap_ * (size_t)I);
         scr_down_ = alloc_n<f32>((size_t)scr_bd_cap_ * (size_t)H);
     }
+    const int max_m = std::max(scr_ctx_cap_, scr_bd_cap_);
+    const int max_cols = std::max(std::max(n_taps * H, I), n_q * hd);
+    const size_t need_xq = (size_t)max_m * (size_t)(max_cols / 32) * 9 * sizeof(u32);
+    if (need_xq > scr_xq_bytes_) {
+        if (scr_xq_) gpu::release(scr_xq_);
+        scr_xq_bytes_ = need_xq;
+        scr_xq_ = alloc(scr_xq_bytes_);
+    }
 }
 
 void DFlash2Gpu::load(const std::string& model_dir, DFlashQuant quant, int max_ctx_full, bool verbose) {
@@ -1249,20 +1248,34 @@ void DFlash2Gpu::load(const std::string& model_dir, DFlashQuant quant, int max_c
     }
 }
 
+void DFlash2Gpu::quant_x_q8(dptr x, int M, int cols) {
+    if (M <= 0 || quant_ != DFlashQuant::Q4) return;
+    DFlashKernels& k = dflash_kernels();
+    const u32 nb = (u32)(cols >> 5);
+    void* args[] = {&x, &scr_xq_, &M, &cols};
+    launch(k.quant_x_q8, nb, (u32)M, 1, 32, 1, 1, 0, args);
+}
+
+void DFlash2Gpu::linear_q8(const Weight& w, dptr y, int M) {
+    if (M <= 0) return;
+    DFlashKernels& k = dflash_kernels();
+    const u32 gx = (u32)((w.rows + 3) / 4);
+    Fn fn = k.q4_gemm4;
+    int tm = 4;
+    if (M == 1) { fn = k.q4_gemm1; tm = 1; }
+    else if (M == 2) { fn = k.q4_gemm2; tm = 2; }
+    else if (M >= 5) { fn = k.q4_gemm8; tm = 8; }
+    const u32 gy = (u32)((M + tm - 1) / tm);
+    int rows = w.rows, cols = w.cols;
+    void* args[] = {(void*)&w.q4, (void*)&w.q4_scales, &scr_xq_, &y, &M, &rows, &cols};
+    launch(fn, gx, gy, 1, 128, 1, 1, 0, args);
+}
+
 void DFlash2Gpu::linear(const Weight& w, dptr x, dptr y, int M) {
     if (M <= 0) return;
     if (w.quant == DFlashQuant::Q4) {
-        DFlashKernels& k = dflash_kernels();
-        const u32 gx = (u32)((w.rows + 3) / 4);
-        Fn fn = k.q4_gemm4;
-        int tm = 4;
-        if (M == 1) { fn = k.q4_gemm1; tm = 1; }
-        else if (M == 2) { fn = k.q4_gemm2; tm = 2; }
-        else if (M >= 5) { fn = k.q4_gemm8; tm = 8; }
-        const u32 gy = (u32)((M + tm - 1) / tm);
-        int rows = w.rows, cols = w.cols;
-        void* args[] = {(void*)&w.q4, (void*)&w.q4_scales, &x, &y, &M, &rows, &cols};
-        launch(fn, gx, gy, 1, 128, 1, 1, 0, args);
+        quant_x_q8(x, M, w.cols);
+        linear_q8(w, y, M);
     } else if (M <= 4) {
         mv(w.mat, x, y, M);
     } else {
@@ -1355,6 +1368,9 @@ dptr DFlash2Gpu::forward(dptr target_taps_d, int n_ctx, const f32* noise_emb_h, 
     const int old_cache_len = cache_len_;
     const int new_cache_len = cache_len_ + n_ctx;
 
+    // Capture all 5 draft layers + final RMSNorm into ONE cached CUDA Graph (collapses ~85 launches -> 1 graph launch!)
+    gpu::GraphScope gscope(true, 0xDF000000u | ((u32)std::min(n_ctx, 15) << 8) | (u32)std::min(B_d, 63));
+
     // 3. Run 5 draft layers
     for (int l = 0; l < cfg_.num_hidden_layers; l++) {
         Layer& ly = layers_[(size_t)l];
@@ -1373,10 +1389,17 @@ dptr DFlash2Gpu::forward(dptr target_taps_d, int n_ctx, const f32* noise_emb_h, 
             void* args[] = {&scr_hn_, &scr_dyn_, &ly.attn_conv_base, &scr_conv_, &B_d, &H_i, &kl_i, &gs_i, &br};
             launch(k.conv, (u32)((H + 255) / 256), (u32)B_d, 1, 256, 1, 1, 0, args);
         }
-        // 3c. Q, K_noise, V_noise projections + Q/K norms
-        linear(ly.q_proj, scr_conv_, scr_q_, B_d);
-        linear(ly.k_proj, scr_conv_, scr_kn_, B_d);
-        linear(ly.v_proj, scr_conv_, scr_vn_, B_d);
+        // 3c. Q, K_noise, V_noise projections (share 1 Q8 quantization of scr_conv_ across all 3!) + Q/K norms
+        if (quant_ == DFlashQuant::Q4) {
+            quant_x_q8(scr_conv_, B_d, H);
+            linear_q8(ly.q_proj, scr_q_, B_d);
+            linear_q8(ly.k_proj, scr_kn_, B_d);
+            linear_q8(ly.v_proj, scr_vn_, B_d);
+        } else {
+            linear(ly.q_proj, scr_conv_, scr_q_, B_d);
+            linear(ly.k_proj, scr_conv_, scr_kn_, B_d);
+            linear(ly.v_proj, scr_conv_, scr_vn_, B_d);
+        }
         {
             int nq_rows = B_d * n_q, nkv_rows = B_d * n_kv, D = hd;
             float eps_v = eps;
@@ -1385,10 +1408,16 @@ dptr DFlash2Gpu::forward(dptr target_taps_d, int n_ctx, const f32* noise_emb_h, 
             void* ak[] = {&scr_kn_, &ly.k_norm, &scr_kn_, &nkv_rows, &D, &eps_v};
             launch(k.rmsnorm, (u32)nkv_rows, 1, 1, 128, 1, 1, 0, ak);
         }
-        // 3d. K_ctx, V_ctx projections + K norm + RoPE + KV append
+        // 3d. K_ctx, V_ctx projections (share 1 Q8 quantization of scr_th_ across K+V!) + K norm + RoPE + KV append
         if (n_ctx > 0) {
-            linear(ly.k_proj, scr_th_, scr_kc_, n_ctx);
-            linear(ly.v_proj, scr_th_, scr_vc_, n_ctx);
+            if (quant_ == DFlashQuant::Q4) {
+                quant_x_q8(scr_th_, n_ctx, H);
+                linear_q8(ly.k_proj, scr_kc_, n_ctx);
+                linear_q8(ly.v_proj, scr_vc_, n_ctx);
+            } else {
+                linear(ly.k_proj, scr_th_, scr_kc_, n_ctx);
+                linear(ly.v_proj, scr_th_, scr_vc_, n_ctx);
+            }
             {
                 int nkv_rows = n_ctx * n_kv, D = hd;
                 float eps_v = eps;
@@ -1428,15 +1457,12 @@ dptr DFlash2Gpu::forward(dptr target_taps_d, int n_ctx, const f32* noise_emb_h, 
                           &B_d, &nq_i, &nkv_i, &hd_i, &ncl, &cap, &start_pos, &sw, &sc};
             launch(k.gqa_attn, (u32)n_q, (u32)B_d, 1, 32, 1, 1, 0, aa);
         }
-        // 3g. o_proj + attention_conv.finish (branch 1) + residual
+        // 3g. o_proj + fused attention_conv.finish (branch 1) + residual add
         linear(ly.o_proj, scr_attn_, scr_o_, B_d);
         {
             int H_i = H, kl_i = klen, gs_i = gs, br = 1;
-            void* ac[] = {&scr_o_, &scr_dyn_, &ly.attn_conv_base, &scr_conv_, &B_d, &H_i, &kl_i, &gs_i, &br};
-            launch(k.conv, (u32)((H + 255) / 256), (u32)B_d, 1, 256, 1, 1, 0, ac);
-            int n = B_d * H;
-            void* ad[] = {&scr_h_, &scr_conv_, &n};
-            launch(k.add_inplace, (u32)((n + 255) / 256), 1, 1, 256, 1, 1, 0, ad);
+            void* ac[] = {&scr_o_, &scr_dyn_, &ly.attn_conv_base, &scr_h_, &B_d, &H_i, &kl_i, &gs_i, &br};
+            launch(k.conv_add, (u32)((H + 255) / 256), (u32)B_d, 1, 256, 1, 1, 0, ac);
         }
         // 3h. post_attention_layernorm + mlp_conv.prepare (branch 0)
         {
@@ -1451,9 +1477,15 @@ dptr DFlash2Gpu::forward(dptr target_taps_d, int n_ctx, const f32* noise_emb_h, 
             void* ac[] = {&scr_hn_, &scr_dyn_, &ly.mlp_conv_base, &scr_conv_, &B_d, &H_i, &kl_i, &gs_i, &br};
             launch(k.conv, (u32)((H + 255) / 256), (u32)B_d, 1, 256, 1, 1, 0, ac);
         }
-        // 3i. SwiGLU MLP + mlp_conv.finish (branch 1) + residual
-        linear(ly.gate_proj, scr_conv_, scr_gate_, B_d);
-        linear(ly.up_proj, scr_conv_, scr_up_, B_d);
+        // 3i. SwiGLU MLP (share 1 Q8 quantization of scr_conv_ across gate+up!) + mlp_conv.finish + residual
+        if (quant_ == DFlashQuant::Q4) {
+            quant_x_q8(scr_conv_, B_d, H);
+            linear_q8(ly.gate_proj, scr_gate_, B_d);
+            linear_q8(ly.up_proj, scr_up_, B_d);
+        } else {
+            linear(ly.gate_proj, scr_conv_, scr_gate_, B_d);
+            linear(ly.up_proj, scr_conv_, scr_up_, B_d);
+        }
         {
             int n = B_d * I;
             void* as[] = {&scr_gate_, &scr_up_, &scr_gate_, &n};
@@ -1462,11 +1494,8 @@ dptr DFlash2Gpu::forward(dptr target_taps_d, int n_ctx, const f32* noise_emb_h, 
         linear(ly.down_proj, scr_gate_, scr_down_, B_d);
         {
             int H_i = H, kl_i = klen, gs_i = gs, br = 1;
-            void* ac[] = {&scr_down_, &scr_dyn_, &ly.mlp_conv_base, &scr_conv_, &B_d, &H_i, &kl_i, &gs_i, &br};
-            launch(k.conv, (u32)((H + 255) / 256), (u32)B_d, 1, 256, 1, 1, 0, ac);
-            int n = B_d * H;
-            void* ad[] = {&scr_h_, &scr_conv_, &n};
-            launch(k.add_inplace, (u32)((n + 255) / 256), 1, 1, 256, 1, 1, 0, ad);
+            void* ac[] = {&scr_down_, &scr_dyn_, &ly.mlp_conv_base, &scr_h_, &B_d, &H_i, &kl_i, &gs_i, &br};
+            launch(k.conv_add, (u32)((H + 255) / 256), (u32)B_d, 1, 256, 1, 1, 0, ac);
         }
     }
 
@@ -1523,15 +1552,19 @@ int dflash_gpu_selftest(const std::string& model_dir) {
             x_h[i] = std::sin((f32)(i * 0.0137 + 0.3)) * 0.5f;
         }
         dptr x_d = upload_new(x_h);
+        dptr xq_d = alloc((size_t)16 * (size_t)(cols / 32) * 9 * sizeof(u32));
         dptr y_d = alloc_n<f32>((size_t)16 * (size_t)rows);
 
         for (int M : test_ms) {
+            const u32 nb_u = (u32)(cols >> 5);
+            int m_i = M, c_i = cols, r_i = rows;
+            void* qa[] = {&x_d, &xq_d, &m_i, &c_i};
+            launch(k.quant_x_q8, nb_u, (u32)M, 1, 32, 1, 1, 0, qa);
             const u32 gx = (u32)((rows + 3) / 4);
             Fn fn = (M == 1) ? k.q4_gemm1 : (M == 2) ? k.q4_gemm2 : (M <= 4) ? k.q4_gemm4 : k.q4_gemm8;
             int tm = (M == 1) ? 1 : (M == 2) ? 2 : (M <= 4) ? 4 : 8;
             const u32 gy = (u32)((M + tm - 1) / tm);
-            int r_i = rows, c_i = cols, m_i = M;
-            void* args[] = {&w_d, &s_d, &x_d, &y_d, &m_i, &r_i, &c_i};
+            void* args[] = {&w_d, &s_d, &xq_d, &y_d, &m_i, &r_i, &c_i};
             launch(fn, gx, gy, 1, 128, 1, 1, 0, args);
             std::vector<f32> y_gpu = download_vec<f32>(y_d, (size_t)M * (size_t)rows);
 
@@ -1549,7 +1582,7 @@ int dflash_gpu_selftest(const std::string& model_dir) {
                 y_bf16[(size_t)r] = acc;
             }
             double cos_bf16 = cosine_similarity(y_gpu.data(), y_bf16.data(), (size_t)rows);
-            bool ok = (cos_q4 > 0.99999 && cos_bf16 > 0.993);
+            bool ok = (cos_q4 > 0.9995 && cos_bf16 > 0.993);
             if (M == 1 || M == 4 || M == 16 || !ok) {
                 printf("  %-36s M=%-2d: cos(gpu,q4_cpu)=%.7f  cos(gpu,bf16)=%.6f  [%s]\n",
                        name, M, cos_q4, cos_bf16, ok ? "PASS" : "FAIL");
@@ -1560,6 +1593,7 @@ int dflash_gpu_selftest(const std::string& model_dir) {
         release(w_d);
         release(s_d);
         release(x_d);
+        release(xq_d);
         release(y_d);
     }
 

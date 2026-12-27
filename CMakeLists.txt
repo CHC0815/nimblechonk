@@ -118,3 +118,10 @@ target_include_directories(t_linux_uring PRIVATE ${NC_INCLUDES})
 target_compile_options(t_linux_uring PRIVATE ${NC_COMMON_FLAGS})
 nc_apply_arch_flags(t_linux_uring)
 target_link_libraries(t_linux_uring PRIVATE nc_platform)
+
+# GPU KV window compaction + YAML config unit test
+add_executable(t_radix_kv tests/t_radix_kv.cpp)
+target_include_directories(t_radix_kv PRIVATE ${NC_INCLUDES})
+target_compile_options(t_radix_kv PRIVATE ${NC_COMMON_FLAGS})
+nc_apply_arch_flags(t_radix_kv)
+target_link_libraries(t_radix_kv PRIVATE nc_handling)

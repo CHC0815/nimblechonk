@@ -65,7 +65,9 @@ struct Runtime {
     double ram_reserve_hard_gib = 3.0;
     double ram_reserve_soft_gib = 4.0;
     double vram_reserve_hard_mb = 300.0;
-    double vram_reserve_soft_mb = 512.0;
+    double vram_reserve_soft_mb = 352.0;
+    int kv_window = 0;
+    int kv_sink = 64;
     int cpu_hard_cap_pct = 90;
     int cpu_soft_cap_pct = 80;
     int phys_cores_total = 1;
@@ -76,6 +78,7 @@ struct Runtime {
     void init(const NimbleConfig& cfg, const std::string& exe_dir, const std::string& root_dir,
               std::atomic<bool>* stop_flag_in = nullptr);
     void enforce_resource_guardrails();
+    bool maybe_compact_kv_window();
     void save_usage();
     void update_telemetry(Telemetry& tele);
     void clear_kv_and_ckpts();
@@ -86,7 +89,8 @@ struct Runtime {
                               const SamplerParams& sp, int max_new, bool save_ckpt,
                               Telemetry* tele, const std::function<bool(int)>& on_token,
                               const std::function<void(int, int)>& on_prefill_progress = {},
-                              const std::function<bool()>& is_cancelled = {});
+                              const std::function<bool()>& is_cancelled = {},
+                              size_t sys_anchor = 0);
 
     RunResult run_completion(const std::vector<int>& ids, const SamplerParams& sp, int max_new,
                              bool reuse_kv, const std::function<bool(int)>& on_token,

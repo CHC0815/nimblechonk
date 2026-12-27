@@ -15,6 +15,7 @@
 #include "common/program_dir.h"
 #include "common/version.h"
 #include "config/yaml_config.h"
+#include "kernels/gpu/graph.h"
 
 using namespace nc;
 
@@ -223,12 +224,23 @@ static int cmd_bench(const CliArgs& a, const NimbleConfig& cfg, const std::strin
     std::vector<int> ids = build_prompt(rt.tok, msgs, cfg.model.effort);
 
     for (int r = 0; r < repeat && !g_stop.load(); ++r) {
+        rt.eng->reset_stats();
+        rt.tiers->reset_stats();
         auto res = rt.run_completion(ids, sp, tokens, false, [](int) { return true; });
         double gen_tps = res.t_gen > 0 ? res.n_gen / res.t_gen : 0.0;
         double pre_tps = res.t_prefill > 0 ? res.n_prompt / res.t_prefill : 0.0;
+        const auto& es = rt.eng->stats();
+        const auto& ts = rt.tiers->stats();
         fprintf(stderr, "pass %d/%d: prompt %d tok in %.2fs (%.1f tok/s) | gen %d tok in %.2fs = %.2f tok/s | %s\n",
                 r + 1, repeat, res.n_prompt, res.t_prefill, pre_tps, res.n_gen, res.t_gen, gen_tps,
                 Runtime::tier_summary(res.t1, res.t2, res.n_gen).c_str());
+        const auto gs = gpu::graph_stats();
+        fprintf(stderr, "  [prof ms] queue=%.1f syncA=%.1f route=%.1f la=%.1f finish=%.1f logits=%.1f end=%.1f | bell gates=%llu given_up=%llu spin=%.1fms | cpu_eval=%.1fms launches=%llu | graphs built=%llu launched=%llu single=%llu build=%.1fms\n",
+                es.sec[PH_QUEUE] * 1e3, es.sec[PH_SYNC_A] * 1e3, es.sec[PH_ROUTE] * 1e3, es.sec[PH_LOOKAHEAD] * 1e3,
+                es.sec[PH_FINISH] * 1e3, es.sec[PH_LOGITS] * 1e3, es.sec[PH_END] * 1e3,
+                (unsigned long long)es.bell.gates, (unsigned long long)es.bell.given_up, es.bell.spin_us / 1e3,
+                ts.ms_eval, (unsigned long long)es.launches,
+                (unsigned long long)gs.built, (unsigned long long)gs.launched, (unsigned long long)gs.single, gs.build_ms);
     }
     rt.save_usage();
     return 0;

@@ -12,9 +12,11 @@ memory:
   ram_reserve_hard_gib: 3.0    # HARD floor: always keep >= 3.0 GiB MemAvailable free for OS/desktop
   ram_reserve_soft_gib: 4.0    # SOFT target: spill/evict RAM Radix checkpoints when MemAvailable < 4.0 GiB
   vram_reserve_hard_mb: 300.0  # HARD NVML floor (EngineOptions::vram_floor): >= 300 MiB free on GPU
-  vram_reserve_soft_mb: 512.0  # SOFT reserve (EngineOptions::vram_reserve & vram_headroom)
+  vram_reserve_soft_mb: 352.0  # SOFT reserve (EngineOptions::vram_reserve & vram_headroom; +48 VRAM experts)
   vram_gb: 0.0                 # 0 = auto-fill remaining VRAM; >0 = explicit cap
   max_ctx: 262144              # Context window (up to 1048576)
+  kv_window: 0                 # DuoAttention Sink+Window KV cap (0 = off / exact DSA; e.g. 16384 bounds KV VRAM)
+  kv_sink: 64                  # Number of initial sink tokens preserved when kv_window compacts KV
   kv_fp8: true
   iq_fp8: true
   kv_grow: true
@@ -22,9 +24,11 @@ memory:
 
 core:
   pack12: true                 # 12-bit lossless BF16 dense packing
+  dense_fp8: true              # MXFP8 GDP dense weights (+1.06 GB VRAM = +320 more hot MXFP4 experts, fma.rn.f16x2)
   fuse_db: true
-  head2: true                  # Two-pass certified output head
+  head2: true                  # Two-pass certified output head (0.40 ms/tok on B=1/MTP)
   draft_head: true             # Certified 2-bit speculative output head
+  mtp_spec: true               # Built-in MTP B=2 speculation (200+ tok/s warm decode; auto-disabled if dflash2.enabled)
   ffn1: true                   # Single-launch sparse-column FFN
   ffn_cols: true
   graphs: true                 # Host-gated CUDA graphs
@@ -65,7 +69,7 @@ tiering:
   kernel_cache: "data/kernel-cache"
 
 dflash2:
-  enabled: false             # Flip true once live calibration/sweep picks optimal params
+  enabled: false             # Optional DFlash2 multi-token drafter (0.92 ms Q8 draft; toggle via --dflash DIR)
   model_dir: "/home/hamb/models/dflash2-nano"
   quant: "q4"                # q4 | fp8 | bf16
   verify_k: 4                # 2..8 tokens verified per target pass
@@ -73,7 +77,7 @@ dflash2:
   tap_mode: 0                # 0..3
   miss_gate: 2.5             # Auto-bypass when rolling SSD misses/tok > miss_gate (0 = off)
   use_selector: true
-  selector_top_k: 32
+  selector_top_k: 16
 
 radix:
   enabled: true

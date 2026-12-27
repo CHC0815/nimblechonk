@@ -39,6 +39,8 @@ HostMat make_linear(const u16* w_bf16, const f32* qscale, int rows, int cols, co
 // W byte = f32_to_e4m3(bf16_to_f32(w) / 2^(e8m0 - 127)) for rows x cols weights with one scale byte per 32 columns
 // of a row. Returns the number of NaN codes produced (0 unless the input contains NaN).
 size_t fp8_encode(const u16* w_bf16, const u8* e8m0, size_t rows, int cols, u8* out);
+// Dynamically quantize a BF16 HostMat (cols % 32 == 0) in-place to MXFP8 (E4M3 + per-32-col E8M0 scale, cos ~0.99965).
+void quantize_hostmat_mxfp8(HostMat& m);
 HostMat concat_rows(const std::vector<const HostMat*>&);                 // same kind and cols; rows in the given order
 f32 host_mat_get(const HostMat&, int r, int c);                          // effective fp32 weight (exact)
 

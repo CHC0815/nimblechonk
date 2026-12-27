@@ -75,6 +75,10 @@ void gdp_step(GdpCore*, dptr qkvg, dptr db, dptr y, int B);
 // FIRST token is also written to S0 [H][dv][dk] and hist0 [C][W-1]. Copying both back over gdp_S / gdp_hist undoes the
 // second token. Under set_run_if the launch does nothing at all when its word is 0. Same bits as two gdp_step(.., 1).
 void gdp_step_pair(GdpCore*, dptr qkvg, dptr db, dptr y, int qkvg_stride, int db_stride, dptr S0, dptr hist0);
+// B consecutive tokens (1 <= B <= 8) in ONE launch, keeping S in registers across all B tokens and writing snapshots
+// 0..B-2 directly to snap_base + b * snap_stride_floats * sizeof(f32) (S followed by hist). Zero D2D copies!
+void gdp_step_rows(GdpCore*, dptr qkvg, dptr db, dptr y, int B, int qkvg_stride, int db_stride,
+                   dptr snap_base, size_t snap_stride_floats);
 void gdp_reset(GdpCore*);                                     // zero state and history (asynchronous)
 void gdp_destroy(GdpCore*);
 

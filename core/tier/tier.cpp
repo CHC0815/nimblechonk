@@ -485,6 +485,10 @@ struct Tiers::Impl {
     void eval_pair_start(const f32* r0, const f32* r1, const u8* const* recs, int n_, f32* const* outs) {
         cpu.evaluate_pair_start(r0, r1, recs, cx ? cx::alt_kernel() : nullptr, n_, outs);
     }
+    // the experts of a multi-row step (B = 1..8): outs[B * i + b], null = row b does not use expert i
+    void eval_batch_start(const f32* const* rs, int B, const u8* const* recs, int n_, f32* const* outs) {
+        cpu.evaluate_batch_start(rs, B, recs, cx ? cx::alt_kernel() : nullptr, n_, outs);
+    }
     // one item of the lists ev_rec / ev_out: its record and where its output row(s) go
     template <class It>
     void ev_push(const It& x, f32* y) {
@@ -2487,19 +2491,34 @@ void Tiers::begin_rows(int moe_ord, const int* ids, int k, int B, std::vector<in
 void Tiers::start_rows(const f32* const* r, int B, f32* y) {
     Impl& I = *im;
     if (!I.open || !I.ranked) die("Tiers::start_rows without begin_rows()");
+    if (I.hits.empty()) { I.rows_started = -1; return; }
     const size_t L = (size_t)I.latent;
-    for (int b = 0; b < B; b++) {
-        I.ev_rec.clear();
-        I.ev_out.clear();
-        for (const Impl::Hit& h : I.hits)
-            if (h.rank / I.row_k == b) { I.ev_rec.push_back(I.ram_ptr(h.slot)); I.ev_out.push_back(y + (size_t)h.rank * L); }
-        if (I.ev_rec.empty()) continue;
-        const i64 e0 = qpc();
-        I.eval_rows_start(r[b], I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
-        I.st.ms_eval += ticks_ms(qpc() - e0);
-        I.rows_started = b;
-        return;
+    // Deduplicate RAM hits by slot across all B rows so each 3.2 MB expert is streamed ONCE from DDR5
+    // across all draft tokens that route to it, and ALL B rows overlap behind the GPU in one dispatch!
+    I.ev_rec.clear();
+    I.ev_out.clear();
+    int slot_list[256];
+    int n_u = 0;
+    for (const Impl::Hit& h : I.hits) {
+        const int b = h.rank / I.row_k;
+        if (b < 0 || b >= B) continue;
+        int idx = -1;
+        for (int u = 0; u < n_u; ++u) {
+            if (slot_list[u] == h.slot) { idx = u; break; }
+        }
+        if (idx < 0) {
+            idx = n_u++;
+            slot_list[idx] = h.slot;
+            I.ev_rec.push_back(I.ram_ptr(h.slot));
+            for (int j = 0; j < B; ++j) I.ev_out.push_back(nullptr);
+        }
+        I.ev_out[(size_t)idx * (size_t)B + (size_t)b] = y + (size_t)h.rank * L;
     }
+    if (n_u == 0) { I.rows_started = -1; return; }
+    const i64 e0 = qpc();
+    I.eval_batch_start(r, B, I.ev_rec.data(), n_u, I.ev_out.data());
+    I.st.ms_eval += ticks_ms(qpc() - e0);
+    I.rows_started = 1; // all B rows started together!
 }
 
 void Tiers::finish_rows(const f32* const* r, int B, f32* y) {
@@ -2509,14 +2528,12 @@ void Tiers::finish_rows(const f32* const* r, int B, f32* y) {
     I.open = false;
     const size_t L = (size_t)I.latent;
     i64 e0 = qpc();
-    if (I.rows_started >= 0) I.cpu.evaluate_each_join();
-    for (int b = 0; b < B; b++) {
-        if (b == I.rows_started) continue;
-        I.ev_rec.clear();
-        I.ev_out.clear();
-        for (const Impl::Hit& h : I.hits)
-            if (h.rank / I.row_k == b) { I.ev_rec.push_back(I.ram_ptr(h.slot)); I.ev_out.push_back(y + (size_t)h.rank * L); }
-        if (!I.ev_rec.empty()) I.eval_rows(r[b], I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
+    if (I.rows_started >= 0) {
+        I.cpu.evaluate_each_join();
+    } else if (!I.hits.empty()) {
+        // Fallback when start_rows wasn't called before finish_rows
+        start_rows(r, B, y);
+        if (I.rows_started >= 0) I.cpu.evaluate_each_join();
     }
     I.rows_started = -1;
     I.st.ms_eval += ticks_ms(qpc() - e0);

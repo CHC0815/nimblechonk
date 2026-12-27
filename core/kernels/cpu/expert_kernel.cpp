@@ -241,7 +241,7 @@ struct Pool::Impl {
     } job;
     std::unique_ptr<PadAtomicI32[]> edone;   // [edone_cap] evaluate_each with Tuning::tail: tasks completed per expert
     int edone_cap = 0;
-    XDigits xq[2];
+    XDigits xq[8];
     KernelOps ops{};
     bool use_avx512 = false;
     size_t part_cap = 0;           // tasks the per-worker partial buffers hold
@@ -312,22 +312,75 @@ void Pool::Impl::run_tasks(Worker& w) {
         else done.v.fetch_add(1, std::memory_order_release);
     };
     int k = claim();
-    // a task with two inputs runs once per input that uses its expert, back to back: the second pass finds the weights in
-    // the cache. `last` = the task's last pass (the next task is claimed there)
+    // A task with nin (1..8) inputs runs back-to-back across every active input that uses its expert,
+    // keeping that expert's ~48 KB task weights hot in L1/L2 cache instead of re-reading from DRAM!
     const int nin = each ? job.nin : 1;
     for (int in = 0; k < total;) {
-        if (nin == 2 && in == 0 && !job.outs[(k / tpe) * 2]) in = 1;
-        const bool last = nin == 1 || in == 1 || !job.outs[(k / tpe) * 2 + 1];
+        const int e = k / tpe;
+        // Fast multi-input batch path for compact records: decodes W1 nibbles & scale palettes ONCE across all active rows!
+        if (each && nin > 1 && in == 0 && job.alt && job.alt[e] && job.altk->task_batch) {
+            const XDigits* xqs[8];
+            float* outs[8];
+            int n_act = 0;
+            for (int ii = 0; ii < nin; ++ii) {
+                if (!job.outs[e * nin + ii]) continue;
+                float* o = w.lpart + (size_t)(w.lused++) * NO;
+                job.pptr[(e * nin + ii) * tpe + (k % tpe)] = o;
+                xqs[n_act] = &this->xq[ii];
+                outs[n_act] = o;
+                n_act++;
+            }
+            if (n_act > 0) {
+                w.dirty = true;
+                const uint8_t* ex = job.experts[e];
+                const int kn = claim_ahead();
+                const uint8_t* pf = nullptr;
+                const uint8_t* pfe = nullptr;
+                if (kn >= 0 && kn < total && job.next_pf > 0) {
+                    const int en = kn / tpe;
+                    if (job.alt[en]) {
+                        pf = job.altk->w1_stream(job.experts[en], kn % tpe);
+                        if (job.altk->hint_next) job.altk->hint_next(job.experts[en], kn % tpe);
+                    } else pf = job.experts[en] + (size_t)(2 * ((kn % tpe) * bpt)) * W1_GROUP_BYTES;
+                    pfe = pf + job.next_pf;
+                }
+                if (n_act == 1) {
+                    job.altk->task(*xqs[0], ex, k % tpe, outs[0], w.alt_scratch, pf, pfe, job.touch_w2);
+                } else {
+                    job.altk->task_batch(xqs, n_act, ex, k % tpe, outs, w.alt_scratch, pf, pfe, job.touch_w2);
+                }
+                completed(e);
+                k = kn >= 0 ? kn : claim();
+                continue;
+            }
+            completed(e);
+            k = claim();
+            continue;
+        }
+        if (nin > 1) {
+            while (in < nin && !job.outs[e * nin + in]) in++;
+            if (in >= nin) {
+                in = 0;
+                if (each) completed(e);
+                k = claim();
+                continue;
+            }
+        }
+        int next_in = in + 1;
+        if (nin > 1) {
+            while (next_in < nin && !job.outs[e * nin + next_in]) next_in++;
+        }
+        const bool last = (nin == 1) || (next_in >= nin);
         const XDigits& xq = this->xq[in];
         float* out = w.out;
         if (each) {                                          // the task's own partial, from +0, in this worker's memory
             out = w.lpart + (size_t)(w.lused++) * NO;
-            job.pptr[nin == 1 ? k : ((k / tpe) * 2 + in) * tpe + k % tpe] = out;
+            job.pptr[nin == 1 ? k : (e * nin + in) * tpe + (k % tpe)] = out;
             // (a task of the second layout clears its partial itself)
-            if (!(tail && job.alt && job.alt[k / tpe])) std::memset(out, 0, sizeof(float) * NO);
+            if (!(tail && job.alt && job.alt[e])) std::memset(out, 0, sizeof(float) * NO);
             w.dirty = true;
         } else if (!w.dirty) { std::memset(w.out, 0, sizeof(w.out)); w.dirty = true; }
-        const int e = k / tpe, b0 = (k % tpe) * bpt, b1 = (b0 + bpt < NB2) ? b0 + bpt : NB2;
+        const int b0 = (k % tpe) * bpt, b1 = (b0 + bpt < NB2) ? b0 + bpt : NB2;
         const uint8_t* ex = job.experts[e];
         if (job.alt && job.alt[e]) {                         // a record of the second layout (evaluate_each only: bpt == 2)
             const int kn = last ? claim_ahead() : -1;
@@ -342,7 +395,7 @@ void Pool::Impl::run_tasks(Worker& w) {
                 pfe = pf + job.next_pf;
             }
             job.altk->task(xq, ex, k % tpe, out, w.alt_scratch, pf, pfe, job.touch_w2);
-            if (!last) { in = 1; continue; }
+            if (!last) { in = next_in; continue; }
             in = 0;
             completed(e);
             k = kn >= 0 ? kn : claim();
@@ -360,7 +413,7 @@ void Pool::Impl::run_tasks(Worker& w) {
             w.pf_end = w.pf_cur + job.next_pf;
         } else w.pf_cur = w.pf_end = nullptr;
         ops.task_w2(w, ex, b0, b1, out, job.touch_w2);
-        if (!last) { in = 1; continue; }
+        if (!last) { in = next_in; continue; }
         in = 0;
         if (each) completed(e);
         k = kn >= 0 ? kn : claim();
@@ -558,21 +611,27 @@ void Pool::warm_quiesce() { impl_->warm.quiesce(); }
 void Pool::warm_resume() { impl_->warm.resume(); }
 
 void Pool::evaluate_each_start(const float* x, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs) {
-    start_(x, nullptr, experts, alt, ak, n, outs);
+    const float* xs[1] = {x};
+    start_batch_(xs, 1, experts, alt, ak, n, outs);
 }
 void Pool::evaluate_pair_start(const float* x0, const float* x1, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs) {
     if (!x1) { std::fputs("ek::Pool::evaluate_pair_start: null input\n", stderr); std::abort(); }
     for (int e = 0; e < n; e++) if (!outs[2 * e] && !outs[2 * e + 1]) { std::fputs("ek::Pool::evaluate_pair_start: an expert without a row\n", stderr); std::abort(); }
-    start_(x0, x1, experts, alt, ak, n, outs);
+    const float* xs[2] = {x0, x1};
+    start_batch_(xs, 2, experts, alt, ak, n, outs);
 }
-void Pool::start_(const float* x, const float* x1, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs) {
+void Pool::evaluate_batch_start(const float* const* xs, int nin, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs) {
+    if (nin < 1 || nin > 8) { std::fputs("ek::Pool::evaluate_batch_start: nin must be 1..8\n", stderr); std::abort(); }
+    start_batch_(xs, nin, experts, alt, ak, n, outs);
+}
+void Pool::start_batch_(const float* const* xs, int nin, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs) {
     Impl& I = *impl_;
     if (alt && !ak) { std::fputs("ek::Pool::evaluate_each: alt records without an AltKernel\n", stderr); std::abort(); }
     if (n <= 0) { std::fputs("ek::Pool::evaluate_each_start: n must be >= 1\n", stderr); std::abort(); }
     if (I.in_call.test_and_set(std::memory_order_acquire)) { std::fputs("ek::Pool::evaluate_each: concurrent calls on one pool are not allowed\n", stderr); std::abort(); }
     I.warm.stop();
     Impl::Job& J = I.job;
-    J.x = x; J.experts = experts; J.weights = nullptr; J.n = n;
+    J.x = xs[0]; J.experts = experts; J.weights = nullptr; J.n = n;
     J.bpt = 2;                                               // the canonical task (canon.h step 4)
     J.tasks_per_expert = (NB2 + J.bpt - 1) / J.bpt;
     J.total = n * J.tasks_per_expert;
@@ -581,7 +640,7 @@ void Pool::start_(const float* x, const float* x1, const uint8_t* const* experts
     J.w1_kernel = 1; J.touch_w2 = tuning.touch_w2;
     J.each = true;
     J.outs = outs;
-    J.nin = x1 ? 2 : 1;
+    J.nin = nin;
     J.total2 = n * J.nin * (NO / 64);
     if ((size_t)(J.total * J.nin) > I.part_cap) {
         I.part_cap = (size_t)(J.total * J.nin);
@@ -623,8 +682,8 @@ void Pool::start_(const float* x, const float* x1, const uint8_t* const* experts
         for (int e = 0; e < n; e++) I.edone[(size_t)e].v.store(0, std::memory_order_relaxed);
     }
     for (int i = 0; i < J.nin; i++) {
-        if (tuning.vec_quant && I.ops.quantise_p2) I.ops.quantise_p2(i ? x1 : x, I.xq[i]);
-        else quantise_x_p2(i ? x1 : x, I.xq[i]);
+        if (tuning.vec_quant && I.ops.quantise_p2) I.ops.quantise_p2(xs[i], I.xq[i]);
+        else quantise_x_p2(xs[i], I.xq[i]);
     }
     I.next.v.store(0, std::memory_order_relaxed);
     I.next2.v.store(0, std::memory_order_relaxed);

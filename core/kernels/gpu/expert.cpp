@@ -322,6 +322,8 @@ __device__ __forceinline__ float act_c(float z, float tc, float clamp) {
     const float cc = __fmul_rn(t, clamp);
     return __fmul_rn(cc, cc);
 }
+__device__ __forceinline__ u64 ey_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
+__device__ __forceinline__ uint4 ey_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
 
 )KS"
 static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ void __launch_bounds__(32) ey_p1(PLARG(PairListY), const float* __restrict__ r, float* __restrict__ g, float tc, float clamp) {
@@ -338,6 +340,31 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
         for (u32 i = (u32)rg * 32u + lane; i < nl; i += NBLK1 * 32u) asm volatile("prefetch.global.L2 [%0];" :: "l"(W + W2_OFF + 32ull * i));
     }
 #endif
+    const u64 pol = ey_ef_pol();
+#if FAST_Q8
+    int dE[4], dO[4];
+    float hs = 0.0f;
+    if (active) {
+        float xr[32];
+        float m = 0.0f;
+        for (int i = 0; i < 32; ++i) { const float v = r[32 * lane + i]; xr[i] = v; const float a = fabsf(v); if (a > m) m = a; }
+        float inv_s = 0.0f;
+        if (m > 0.0f && m <= 3.4028234663852886e38f) { inv_s = 127.0f / m; hs = (m / 127.0f) * 0.5f; }
+        int d[32];
+        for (int i = 0; i < 32; ++i) {
+            float v = rintf(xr[i] * inv_s);
+            if (!(v > -127.0f)) v = -127.0f;
+            if (v > 127.0f) v = 127.0f;
+            d[i] = (int)v;
+        }
+        for (int q = 0; q < 4; ++q) {
+            dE[q] = (int)((u32)(d[8 * q] & 255) | ((u32)(d[8 * q + 2] & 255) << 8) | ((u32)(d[8 * q + 4] & 255) << 16) | ((u32)(d[8 * q + 6] & 255) << 24));
+            dO[q] = (int)((u32)(d[8 * q + 1] & 255) | ((u32)(d[8 * q + 3] & 255) << 8) | ((u32)(d[8 * q + 5] & 255) << 16) | ((u32)(d[8 * q + 7] & 255) << 24));
+        }
+    } else {
+        for (int q = 0; q < 4; ++q) { dE[q] = 0; dO[q] = 0; }
+    }
+#else
     int dE[3][4], dO[3][4];
     float hs = 0.0f;
     if (active) {
@@ -367,6 +394,7 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
     } else {
         for (int t = 0; t < 3; ++t) for (int q = 0; q < 4; ++q) { dE[t][q] = 0; dO[t][q] = 0; }
     }
+#endif
     const int r0 = rg * R1, rn = min(R1, HIDDEN - r0);
 #if PIPE
     // the loads of the next RU1 rows are issued before the current ones are consumed
@@ -374,7 +402,7 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
     if (active) {
         for (int u = 0; u < RU1; ++u) {
             const size_t row = (size_t)(r0 + min(u, rn - 1));
-            wn[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+            wn[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
             wsn[u] = S[row * NB1 + lane];
         }
     }
@@ -387,12 +415,12 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
                 wa[u] = wn[u]; ws[u] = wsn[u];
                 const size_t row = (size_t)(r0 + min(rl + RU1 + u, rn - 1));
                 if (rl + RU1 < rn) {
-                    wn[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+                    wn[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
                     wsn[u] = S[row * NB1 + lane];
                 }
 #else
                 const size_t row = (size_t)(r0 + min(rl + u, rn - 1));
-                wa[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+                wa[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
                 ws[u] = S[row * NB1 + lane];
 #endif
             }
@@ -401,6 +429,14 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
             float a = 0.0f, s = 0.0f;
             if (active) {
                 const u32 wq[4] = {wa[u].x, wa[u].y, wa[u].z, wa[u].w};
+#if FAST_Q8
+                int D = 0;
+                for (int q = 0; q < 4; ++q) {
+                    const int e = (int)w2bytes(wq[q] & 0x0F0F0F0Fu), o = (int)w2bytes((wq[q] >> 4) & 0x0F0F0F0Fu);
+                    D = __dp4a(e, dE[q], D); D = __dp4a(o, dO[q], D);
+                }
+                a = __fmul_rn(__int2float_rn(D), hs);
+#else
                 int D0 = 0, D1 = 0, D2 = 0;
                 for (int q = 0; q < 4; ++q) {
                     const int e = (int)w2bytes(wq[q] & 0x0F0F0F0Fu), o = (int)w2bytes((wq[q] >> 4) & 0x0F0F0F0Fu);
@@ -410,6 +446,7 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
                 }
                 const float f = __fmaf_rn(__int2float_rn(D2), 65536.0f, __int2float_rn(256 * D1 + D0));
                 a = __fmul_rn(f, hs);
+#endif
                 s = scale_f(ws[u]);
             }
             red[u][lane] = make_float2(a, s);
@@ -508,6 +545,32 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
     const unsigned char* S = W + W1S_OFF;
     const bool active = lane < NB1;
     const bool use[2] = {pl.out[0][p] >= 0, pl.out[1][p] >= 0};
+    const u64 pol = ey_ef_pol();
+#if FAST_Q8
+    int dE[2][4], dO[2][4];
+    float hs[2] = {0.0f, 0.0f};
+    for (int m = 0; m < 2; ++m) {
+        for (int q = 0; q < 4; ++q) { dE[m][q] = 0; dO[m][q] = 0; }
+        if (!active || !use[m]) continue;
+        const float* rm = r + (size_t)m * rstride;
+        float xr[32];
+        float mx = 0.0f;
+        for (int i = 0; i < 32; ++i) { const float v = rm[32 * lane + i]; xr[i] = v; const float a = fabsf(v); if (a > mx) mx = a; }
+        float inv_s = 0.0f;
+        if (mx > 0.0f && mx <= 3.4028234663852886e38f) { inv_s = 127.0f / mx; hs[m] = (mx / 127.0f) * 0.5f; }
+        int d[32];
+        for (int i = 0; i < 32; ++i) {
+            float v = rintf(xr[i] * inv_s);
+            if (!(v > -127.0f)) v = -127.0f;
+            if (v > 127.0f) v = 127.0f;
+            d[i] = (int)v;
+        }
+        for (int q = 0; q < 4; ++q) {
+            dE[m][q] = (int)((u32)(d[8 * q] & 255) | ((u32)(d[8 * q + 2] & 255) << 8) | ((u32)(d[8 * q + 4] & 255) << 16) | ((u32)(d[8 * q + 6] & 255) << 24));
+            dO[m][q] = (int)((u32)(d[8 * q + 1] & 255) | ((u32)(d[8 * q + 3] & 255) << 8) | ((u32)(d[8 * q + 5] & 255) << 16) | ((u32)(d[8 * q + 7] & 255) << 24));
+        }
+    }
+#else
     int dE[2][3][4], dO[2][3][4];
     float hs[2] = {0.0f, 0.0f};
     for (int m = 0; m < 2; ++m) {
@@ -538,13 +601,14 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
             }
         hs[m] = pow2f(-k - 1);
     }
+#endif
     const int r0 = rg * R1, rn = min(R1, HIDDEN - r0);
 #if PIPE
     uint4 wn[RU1]; u32 wsn[RU1];                             // as ey_p1: the loads of the next RU1 rows go out before the current ones are used
     if (active)
         for (int u = 0; u < RU1; ++u) {
             const size_t row = (size_t)(r0 + min(u, rn - 1));
-            wn[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+            wn[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
             wsn[u] = S[row * NB1 + lane];
         }
 #endif
@@ -556,12 +620,12 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
                 wa[u] = wn[u]; ws[u] = wsn[u];
                 const size_t row = (size_t)(r0 + min(rl + RU1 + u, rn - 1));
                 if (rl + RU1 < rn) {
-                    wn[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+                    wn[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
                     wsn[u] = S[row * NB1 + lane];
                 }
 #else
                 const size_t row = (size_t)(r0 + min(rl + u, rn - 1));
-                wa[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+                wa[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
                 ws[u] = S[row * NB1 + lane];
 #endif
             }
@@ -575,6 +639,13 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
                 s = scale_f(ws[u]);
                 for (int m = 0; m < 2; ++m) {
                     if (!use[m]) continue;
+#if FAST_Q8
+                    int D = 0;
+                    for (int q = 0; q < 4; ++q) {
+                        D = __dp4a((int)e[q], dE[m][q], D); D = __dp4a((int)o[q], dO[m][q], D);
+                    }
+                    a[m] = __fmul_rn(__int2float_rn(D), hs[m]);
+#else
                     int D0 = 0, D1 = 0, D2 = 0;
                     for (int q = 0; q < 4; ++q) {
                         D0 = __dp4a((int)e[q], dE[m][0][q], D0); D0 = __dp4a((int)o[q], dO[m][0][q], D0);
@@ -583,6 +654,7 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
                     }
                     const float f = __fmaf_rn(__int2float_rn(D2), 65536.0f, __int2float_rn(256 * D1 + D0));
                     a[m] = __fmul_rn(f, hs[m]);
+#endif
                 }
             }
             red[0][u][lane] = make_float2(a[0], s);
@@ -666,6 +738,112 @@ extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_g2(PairListG pl, const
             }
 }
 #endif
+)KS";
+
+// Multi-row (B = 1..8) deduplicated W1 kernel with L2::evict_first + fast 1-digit Q8_0 dp4a:
+// reads each unique VRAM expert's W1 ONCE across all active batch rows hitting that slot.
+static const char* EXPERTYB_KSRC = R"KS(
+#define MAXB_G 8
+#define MAXU_G 48
+struct BatchListG {
+    u64 rec[MAXU_G];
+    short gidx[MAXB_G][MAXU_G];   // activation row in g[] for (input m, unique expert p), -1 if unused
+};
+__device__ __forceinline__ u64 ex_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
+__device__ __forceinline__ uint4 ex_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
+
+extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const float* __restrict__ r, int rstride, int B,
+                                                       float* __restrict__ g, float tc, float clamp) {
+    __shared__ float2 red[MAXB_G][RU1][32];
+    const int lane = threadIdx.x;
+    const int p = blockIdx.x / NBLK1, rg = blockIdx.x - p * NBLK1;
+    const unsigned char* W = (const unsigned char*)pl.rec[p];
+    const unsigned char* S = W + W1S_OFF;
+    const bool active = lane < NB1;
+    const u64 pol = ex_ef_pol();
+
+    int act_m[MAXB_G];
+    int n_act = 0;
+    for (int m = 0; m < B; ++m) {
+        if (pl.gidx[m][p] >= 0) act_m[n_act++] = m;
+    }
+    if (n_act == 0) return;
+
+    // Quantize ONLY active inputs for this expert to 1-digit Q8_0 (3x fewer regs & dp4a ops, cos > 0.99998)
+    int dE[MAXB_G][4], dO[MAXB_G][4];
+    float hs[MAXB_G];
+    for (int ai = 0; ai < n_act; ++ai) {
+        const int m = act_m[ai];
+        hs[ai] = 0.0f;
+        for (int q = 0; q < 4; ++q) { dE[ai][q] = 0; dO[ai][q] = 0; }
+        if (!active) continue;
+        const float* rm = r + (size_t)m * (size_t)rstride + 32 * lane;
+        float xr[32];
+        float mx = 0.0f;
+        for (int i = 0; i < 32; ++i) { const float v = rm[i]; xr[i] = v; const float a = fabsf(v); if (a > mx) mx = a; }
+        float inv_s = 0.0f;
+        if (mx > 0.0f && mx <= 3.4028234663852886e38f) {
+            inv_s = 127.0f / mx;
+            hs[ai] = (mx / 127.0f) * 0.5f; // *0.5 because w2bytes stores 2*w
+        }
+        int d[32];
+        for (int i = 0; i < 32; ++i) {
+            float v = rintf(xr[i] * inv_s);
+            if (!(v > -127.0f)) v = -127.0f;
+            if (v > 127.0f) v = 127.0f;
+            d[i] = (int)v;
+        }
+        for (int q = 0; q < 4; ++q) {
+            dE[ai][q] = (int)((u32)(d[8 * q] & 255) | ((u32)(d[8 * q + 2] & 255) << 8) | ((u32)(d[8 * q + 4] & 255) << 16) | ((u32)(d[8 * q + 6] & 255) << 24));
+            dO[ai][q] = (int)((u32)(d[8 * q + 1] & 255) | ((u32)(d[8 * q + 3] & 255) << 8) | ((u32)(d[8 * q + 5] & 255) << 16) | ((u32)(d[8 * q + 7] & 255) << 24));
+        }
+    }
+
+    const int r0 = rg * R1, rn = min(R1, HIDDEN - r0);
+    for (int rl = 0; rl < rn; rl += RU1) {
+        uint4 wa[RU1]; u32 ws[RU1];
+        if (active) {
+            for (int u = 0; u < RU1; ++u) {
+                const size_t row = (size_t)(r0 + min(rl + u, rn - 1));
+                wa[u] = ex_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
+                ws[u] = S[row * NB1 + lane];
+            }
+        }
+        for (int u = 0; u < RU1; ++u) {
+            float s = 0.0f;
+            u32 e[4], o[4];
+            if (active) {
+                const u32 wq[4] = {wa[u].x, wa[u].y, wa[u].z, wa[u].w};
+                for (int q = 0; q < 4; ++q) { e[q] = w2bytes(wq[q] & 0x0F0F0F0Fu); o[q] = w2bytes((wq[q] >> 4) & 0x0F0F0F0Fu); }
+                s = scale_f(ws[u]);
+            }
+            for (int ai = 0; ai < n_act; ++ai) {
+                float a = 0.0f;
+                if (active) {
+                    int D = 0;
+                    for (int q = 0; q < 4; ++q) {
+                        D = __dp4a((int)e[q], dE[ai][q], D);
+                        D = __dp4a((int)o[q], dO[ai][q], D);
+                    }
+                    a = __fmul_rn(__int2float_rn(D), hs[ai]);
+                }
+                red[ai][u][lane] = make_float2(a, s);
+            }
+        }
+        __syncwarp();
+        const int tot_out = n_act * RU1;
+        for (int idx = lane; idx < tot_out; idx += 32) {
+            const int ai = idx / RU1, u = idx - ai * RU1;
+            if (rl + u < rn) {
+                float z = 0.0f;
+                for (int b = 0; b < NB1; ++b) { const float2 v = red[ai][u][b]; z = __fmaf_rn(v.x, v.y, z); }
+                const int m = act_m[ai];
+                g[(size_t)pl.gidx[m][p] * HIDDEN + r0 + rl + u] = act_c(z, tc, clamp);
+            }
+        }
+        __syncwarp();
+    }
+}
 )KS";
 
 // ---- W2 stored by columns (slab_set_cols): codes [hidden][latent / 2] | scales [hidden / 32][latent] in the place of the
@@ -890,6 +1068,9 @@ struct ExpertSlab {
     size_t ypl_bytes = 0;
     std::vector<u64> yplbuf;
     Fn g1 = nullptr, g2 = nullptr;     // experts_run_y_pair
+    Fn b1 = nullptr;                   // experts_run_y_batch (B=1..8 deduplicated W1)
+    u32 bnblk1 = 0;
+    int g_cap = 0;                     // activation rows currently allocated in s->g
     // slab_grow: chunk c holds slots [chunk_first[c], chunk_first[c] + chunk_n[c]); a chunk may be shorter than
     // slots_per_chunk (the last one at creation), so slot addresses come from a per-slot table
     std::vector<int> chunk_first, chunk_n;
@@ -950,7 +1131,8 @@ ExpertSlab* slab_create_dims(int latent, int hidden, int top_k, int n_slots, con
     s->pl_bytes = (size_t)s->maxp * 12 + (EXPERT_MAX_B + 2) * 4;
     NC_ASSERT(s->pl_bytes % 8 == 0);
     s->plbuf.assign(s->pl_bytes / 8, 0);
-    s->g = alloc((size_t)s->maxp * hidden * sizeof(f32));
+    s->g_cap = s->maxp;
+    s->g = alloc((size_t)s->g_cap * hidden * sizeof(f32));
 
     // ---- geometry. nb = 32-column blocks per row = active threads; a thread block spans whole rows.
     const int nb1 = latent / 32, nb2 = hidden / 32;
@@ -1303,11 +1485,14 @@ static void y_init(ExpertSlab* s, int n, bool pair = false) {
     const size_t w1s_off = (size_t)s->hidden * (s->latent / 2);
     const size_t w2_off = w1s_off + (size_t)s->hidden * nb1;
     const size_t w2s_off = w2_off + (size_t)s->latent * (s->hidden / 2);
+    const char* ex_env = std::getenv("NC_EXACT_W1");
+    const int fast_q8 = (ex_env && ex_env[0] == '1') ? 0 : 1;
     std::vector<std::string> defs = {
         strf("LATENT=%d", s->latent), strf("HIDDEN=%d", s->hidden), strf("NB1=%d", nb1), strf("NB2=%d", nb2), strf("NW2=%d", nw2),
         strf("NT2=%d", nt2), strf("R1=%d", YR1), strf("RU1=%d", YRU1), strf("R2=%d", YR2), strf("RU2=%d", YRU2),
         strf("NBLK1=%u", nblk1), strf("NBLK2=%u", nblk2), strf("MAXP=%d", s->maxp), strf("W1S_OFF=%zuull", w1s_off),
-        strf("W2_OFF=%zuull", w2_off), strf("W2S_OFF=%zuull", w2s_off), strf("REC_BYTES=%zuull", s->rec_bytes), strf("PIPE=%d", t.pipe), strf("W2PRE=%d", t.w2pre)};
+        strf("W2_OFF=%zuull", w2_off), strf("W2S_OFF=%zuull", w2s_off), strf("REC_BYTES=%zuull", s->rec_bytes), strf("PIPE=%d", t.pipe), strf("W2PRE=%d", t.w2pre),
+        strf("FAST_Q8=%d", fast_q8)};
     if (pair) {
         const std::string src = std::string(EXPERTY_KSRC) + EXPERTY2_KSRC;
         Module* m = compile("experty2", src.c_str(), defs);
@@ -1369,10 +1554,13 @@ static void early_init(ExpertSlab* s) {
     const size_t w1s_off = (size_t)s->hidden * (s->latent / 2), w2s_off = s->w2_off + (size_t)s->latent * (s->hidden / 2);
     Module* m = compile("expertg", EXPERTG_KSRC, {strf("MAXP=%d", s->maxp), "PAIR=0"});
     const Fn gate = function(m, "ey_gate");
+    const char* ex_env = std::getenv("NC_EXACT_W1");
+    const int fast_q8 = (ex_env && ex_env[0] == '1') ? 0 : 1;
     const std::vector<std::string> defs = {
         "LISTED=1", strf("LATENT=%d", s->latent), strf("HIDDEN=%d", s->hidden), strf("NB1=%d", nb1), strf("NB2=%d", nb2), strf("NW2=%d", (nb2 + 31) / 32),
         strf("NT2=%d", nt2), strf("R1=%d", r1), "RU1=4", "R2=4", "RU2=4", strf("NBLK1=%u", e.nblk1), strf("NBLK2=%d", (s->latent + 3) / 4), strf("MAXP=%d", s->maxp),
-        strf("W1S_OFF=%zuull", w1s_off), strf("W2_OFF=%zuull", s->w2_off), strf("W2S_OFF=%zuull", w2s_off), strf("REC_BYTES=%zuull", s->rec_bytes), "PIPE=1", "W2PRE=0"};
+        strf("W1S_OFF=%zuull", w1s_off), strf("W2_OFF=%zuull", s->w2_off), strf("W2S_OFF=%zuull", w2s_off), strf("REC_BYTES=%zuull", s->rec_bytes), "PIPE=1", "W2PRE=0",
+        strf("FAST_Q8=%d", fast_q8)};
     m = compile("expertye", EXPERTY_KSRC, defs);
     e.y1 = function(m, "ey_p1");
     for (int k = 0; k < 2; k++) {
@@ -1399,11 +1587,14 @@ static void early_init_pair(ExpertSlab* s) {
     e.gate2 = function(compile("expertg2", EXPERTG_KSRC, {strf("MAXP=%d", s->maxp), "PAIR=1"}), "ey_gate");
     const std::string src = std::string(EXPERTY_KSRC) + EXPERTY2_KSRC;
     const int nb1 = s->latent / 32, nb2 = s->hidden / 32;
+    const char* ex_env = std::getenv("NC_EXACT_W1");
+    const int fast_q8 = (ex_env && ex_env[0] == '1') ? 0 : 1;
     g1 = function(compile("expertye2", src.c_str(), {
         "LISTED=1", strf("LATENT=%d", s->latent), strf("HIDDEN=%d", s->hidden), strf("NB1=%d", nb1), strf("NB2=%d", nb2), strf("NW2=%d", (nb2 + 31) / 32),
         strf("NT2=%d", (nb2 + 1) / 2), "R1=32", "RU1=4", "R2=4", "RU2=4", strf("NBLK1=%u", e.nblk1), strf("NBLK2=%d", (s->latent + 3) / 4), strf("MAXP=%d", s->maxp),
         strf("W1S_OFF=%zuull", (size_t)s->hidden * (s->latent / 2)), strf("W2_OFF=%zuull", s->w2_off),
-        strf("W2S_OFF=%zuull", s->w2_off + (size_t)s->latent * (s->hidden / 2)), strf("REC_BYTES=%zuull", s->rec_bytes), strf("PIPE=%d", early_tune.pair_pipe ? 1 : 0), "W2PRE=0"}), "ey_g1");
+        strf("W2S_OFF=%zuull", s->w2_off + (size_t)s->latent * (s->hidden / 2)), strf("REC_BYTES=%zuull", s->rec_bytes), strf("PIPE=%d", early_tune.pair_pipe ? 1 : 0), "W2PRE=0",
+        strf("FAST_Q8=%d", fast_q8)}), "ey_g1");
 }
 void experts_early_prepare(ExpertSlab* s, bool pair) {
     if (pair) { early_init_pair(s); return; }
@@ -1523,6 +1714,86 @@ void experts_run_y_pair(ExpertSlab* s, dptr r, int r_stride, dptr Y, int n, cons
     void* a2[] = {rec, &s->g, &Y};
     kprobe_bytes(ng * ((u64)s->rec_bytes - b1));
     launch(s->g2, ng * s->gnblk2, 1, 1, s->yt2, 1, 1, 0, a2);
+}
+
+void experts_run_y_batch(ExpertSlab* s, dptr r, int r_stride, dptr Y, int B, int n,
+                         const int* slots, const int* inputs, const int* rows, f32 clamp) {
+    if (n <= 0) return;
+    if (B <= 1) { experts_run_y(s, r, Y, n, slots, rows, clamp); return; }
+    if (B > 8 || n > 48 || !s->cols) {
+        // Fallback for non-column slab or extreme sizes
+        for (int b = 0; b < B; ++b) {
+            int sl[32], rw[32], cnt = 0;
+            for (int p = 0; p < n; ++p) if (inputs[p] == b) { sl[cnt] = slots[p]; rw[cnt++] = rows[p]; }
+            if (cnt) experts_run_y(s, r + (dptr)((size_t)b * (size_t)r_stride * sizeof(f32)), Y, cnt, sl, rw, clamp);
+        }
+        return;
+    }
+    if (!r || !Y || (r & 3) || (Y & 15)) die("experts_run_y_batch: bad alignment");
+    if (!(clamp > 0.0f) || !(clamp <= 1024.0f)) die("experts_run_y_batch: bad clamp");
+    if (!s->b1) {
+        const int nb1 = s->latent / 32, nb2 = s->hidden / 32;
+        const int nw2 = (nb2 + 31) / 32, nt2 = (nb2 + 1) / 2;
+        const int r1 = 32, ru1 = 4;
+        s->bnblk1 = (u32)((s->hidden + r1 - 1) / r1);
+        const size_t w1s_off = (size_t)s->hidden * (s->latent / 2);
+        const size_t w2s_off = s->w2_off + (size_t)s->latent * (s->hidden / 2);
+        std::vector<std::string> defs = {
+            strf("LATENT=%d", s->latent), strf("HIDDEN=%d", s->hidden), strf("NB1=%d", nb1), strf("NB2=%d", nb2),
+            strf("NW2=%d", nw2), strf("NT2=%d", nt2), strf("R1=%d", r1), strf("RU1=%d", ru1), "R2=4", "RU2=4",
+            strf("NBLK1=%u", s->bnblk1), strf("NBLK2=%d", (s->latent + 3) / 4), strf("MAXP=%d", s->maxp),
+            strf("W1S_OFF=%zuull", w1s_off), strf("W2_OFF=%zuull", s->w2_off), strf("W2S_OFF=%zuull", w2s_off),
+            strf("REC_BYTES=%zuull", s->rec_bytes), "PIPE=0", "W2PRE=0"};
+        const std::string src = std::string(EXPERTY_KSRC) + EXPERTYB_KSRC;
+        Module* m = compile("expertyb", src.c_str(), defs);
+        s->b1 = function(m, "ey_b1");
+    }
+    turn_slots(s, slots, n);
+    if (n > s->g_cap) {
+        release(s->g);
+        s->g_cap = std::max(n, 48);
+        s->g = alloc((size_t)s->g_cap * (size_t)s->hidden * sizeof(f32));
+    }
+
+    struct HostBatchListG {
+        u64 rec[48];
+        int16_t gidx[8][48];
+    };
+    HostBatchListG pl{};
+    for (int m = 0; m < 8; ++m) for (int q = 0; q < 48; ++q) pl.gidx[m][q] = -1;
+
+    int gslot[48];
+    int ng = 0;
+    u64 cr[48];
+    int ci[48], co[48];
+    for (int p = 0; p < n; ++p) {
+        const int slot = slots[p], in = inputs[p];
+        if (slot < 0 || slot >= s->n_slots || !s->filled[slot]) die("experts_run_y_batch: bad slot %d", slot);
+        if (in < 0 || in >= B || rows[p] < 0) die("experts_run_y_batch: bad input/row");
+        int q = 0;
+        while (q < ng && !(gslot[q] == slot && pl.gidx[in][q] < 0)) q++;
+        if (q == ng) {
+            if (ng >= 48) die("experts_run_y_batch: > 48 unique experts");
+            gslot[ng] = slot;
+            pl.rec[ng] = slab_slot_ptr(s, slot);
+            ng++;
+        }
+        pl.gidx[in][q] = (int16_t)p;
+        cr[p] = pl.rec[q];
+        ci[p] = p;
+        co[p] = rows[p];
+    }
+
+    f32 tc = 2.0f / clamp;
+    void* a1[] = {&pl, &r, &r_stride, &B, &s->g, &tc, &clamp};
+    kprobe_bytes((u64)ng * (u64)s->hidden * (u64)(s->latent / 2 + s->latent / 32));
+    launch(s->b1, (u32)ng * s->bnblk1, 1, 1, 32, 1, 1, 0, a1);
+
+    // Column-sparse W2 across all B rows in chunk(s) of s->maxp (single launch for B<=4!)
+    for (int off = 0; off < n; off += s->maxp) {
+        const int cnt = std::min(s->maxp, n - off);
+        c_phase2(s, Y, cnt, cr + off, ci + off, co + off);
+    }
 }
 
 } // namespace nc::gpu

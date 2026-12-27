@@ -235,6 +235,8 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     if (key == "memory.vram_reserve_mb") return need_dbl(c.memory.vram_reserve_soft_mb);
     if (key == "memory.vram_gb") return need_dbl(c.memory.vram_gb);
     if (key == "memory.max_ctx") return need_int(c.memory.max_ctx);
+    if (key == "memory.kv_window") return need_int(c.memory.kv_window);
+    if (key == "memory.kv_sink") return need_int(c.memory.kv_sink);
     if (key == "memory.kv_fp8") return need_bool(c.memory.kv_fp8);
     if (key == "memory.iq_fp8") return need_bool(c.memory.iq_fp8);
     if (key == "memory.kv_grow") return need_bool(c.memory.kv_grow);
@@ -242,6 +244,7 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
 
     // core.* (and cpu.* aliases)
     if (key == "core.pack12") return need_bool(c.core.pack12);
+    if (key == "core.dense_fp8") return need_bool(c.core.dense_fp8);
     if (key == "core.fuse_db") return need_bool(c.core.fuse_db);
     if (key == "core.head2") return need_bool(c.core.head2);
     if (key == "core.draft_head") return need_bool(c.core.draft_head);
@@ -510,6 +513,8 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("vram-gb")) cfg.memory.vram_gb = as_dbl("vram-gb");
     if (has("ctx")) cfg.memory.max_ctx = as_int("ctx");
     if (has("max-ctx")) cfg.memory.max_ctx = as_int("max-ctx");
+    if (has("kv-window")) cfg.memory.kv_window = as_int("kv-window");
+    if (has("kv-sink")) cfg.memory.kv_sink = as_int("kv-sink");
     if (has("kv")) cfg.memory.kv_fp8 = (lower(str("kv")) == "fp8");
     if (has("iq")) cfg.memory.iq_fp8 = (lower(str("iq")) == "fp8");
     if (has("no-grow")) cfg.memory.kv_grow = false;
@@ -517,6 +522,7 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
 
     // core & platform
     if (has("pack12")) cfg.core.pack12 = as_bool("pack12");
+    if (has("dense-fp8")) cfg.core.dense_fp8 = as_bool("dense-fp8");
     if (has("fuse-db")) cfg.core.fuse_db = as_bool("fuse-db");
     if (has("head2")) cfg.core.head2 = as_bool("head2");
     if (has("draft-head")) cfg.core.draft_head = as_bool("draft-head");
@@ -623,6 +629,8 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              "  vram_reserve_soft_mb: %.1f\n"
              "  vram_gb: %.1f\n"
              "  max_ctx: %d\n"
+             "  kv_window: %d\n"
+             "  kv_sink: %d\n"
              "  kv_fp8: %s\n"
              "  iq_fp8: %s\n"
              "  kv_grow: %s\n"
@@ -630,9 +638,11 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              "\n"
              "core:\n"
              "  pack12: %s\n"
+             "  dense_fp8: %s\n"
              "  fuse_db: %s\n"
              "  head2: %s\n"
              "  draft_head: %s\n"
+             "  mtp_spec: %s\n"
              "  ffn1: %s\n"
              "  ffn_cols: %s\n"
              "  graphs: %s\n"
@@ -710,14 +720,18 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              c.memory.vram_reserve_soft_mb,
              c.memory.vram_gb,
              c.memory.max_ctx,
+             c.memory.kv_window,
+             c.memory.kv_sink,
              b(c.memory.kv_fp8),
              b(c.memory.iq_fp8),
              b(c.memory.kv_grow),
              b(c.memory.lock_memory),
              b(c.core.pack12),
+             b(c.core.dense_fp8),
              b(c.core.fuse_db),
              b(c.core.head2),
              b(c.core.draft_head),
+             b(c.core.mtp_spec),
              b(c.core.ffn1),
              b(c.core.ffn_cols),
              b(c.core.graphs),

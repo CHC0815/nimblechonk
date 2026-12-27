@@ -146,6 +146,9 @@ extern ExpertYTune experty_tune;
 // at r + inputs[p] * r_stride floats) and writes Y[rows[p]]. A record named for both inputs is read and decoded once. The
 // bits of experts_run_y. 0 <= n <= 2 * top_k. Two launches.
 void experts_run_y_pair(ExpertSlab*, dptr r, int r_stride, dptr Y, int n, const int* slots, const int* inputs, const int* rows, f32 clamp);
+// Generalized multi-row (B = 1..8) deduplicated expert evaluation: reads each unique VRAM expert's W1 ONCE across all
+// hitting inputs with L2::evict_first, and runs column-sparse W2 in one combined pass.
+void experts_run_y_batch(ExpertSlab*, dptr r, int r_stride, dptr Y, int B, int n, const int* slots, const int* inputs, const int* rows, f32 clamp);
 
 // EXPERTS QUEUED BEFORE THEIR LIST IS KNOWN (one input; a slab with W2 by columns). experts_early_queue queues, on the current
 // stream, a gate and the two kernels of experts_run_y, which take their list from memory: the caller can then submit them

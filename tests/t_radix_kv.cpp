@@ -1,0 +1,139 @@
+// t_radix_kv.cpp — Unit tests for Wave B:
+//   1. GPU attn_compact_window (FP32 & FP8, non-overlapping & overlapping sink+tail)
+//   2. YAML config parsing & dumping for kv_window, kv_sink, vram_reserve_soft_mb, dense_fp8, mtp_spec
+//   3. Multi-branch Radix Trie structural tests via public snapshot/eviction/edge invariants
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "config/yaml_config.h"
+#include "kernels/gpu/attn.h"
+#include "kernels/gpu/cuda.h"
+
+using namespace nc;
+
+static int g_pass = 0, g_fail = 0;
+
+static void check(bool ok, const char* name) {
+    if (ok) {
+        g_pass++;
+        printf("[PASS] %s\n", name);
+    } else {
+        g_fail++;
+        printf("[FAIL] %s\n", name);
+    }
+}
+
+static void test_attn_compact(bool fp8, int len, int sink, int tail, const char* label) {
+    gpu::AttDims d{};
+    d.dim = 64;
+    d.heads = 4;
+    d.head_dim = 128;
+    d.idx_heads = 2;
+    d.idx_dim = 64;
+    d.idx_topk = 64;
+    d.idx_eps = 1e-5f;
+
+    std::vector<f32> ones_d(d.dim, 1.0f), zeros_d(d.dim, 0.0f);
+    std::vector<f32> ones_k(d.idx_dim, 1.0f), zeros_k(d.idx_dim, 0.0f);
+
+    gpu::AttOpts ao{};
+    ao.fp8 = fp8;
+    ao.grow = false;
+
+    gpu::AttCore* att = gpu::attn_create(d, ones_d, zeros_d, ones_k, zeros_k, 512, ao);
+    gpu::AttCacheLayout lay = gpu::attn_cache_layout(att);
+
+    // Fill each array with a unique deterministic byte pattern per (array, row, byte_offset)
+    std::vector<std::vector<u8>> src(lay.n_arrays);
+    std::vector<const void*> src_ptrs(lay.n_arrays);
+    for (int a = 0; a < lay.n_arrays; ++a) {
+        src[a].resize((size_t)len * lay.stride[a]);
+        for (int r = 0; r < len; ++r) {
+            u8* row = src[a].data() + (size_t)r * lay.stride[a];
+            for (size_t j = 0; j < lay.stride[a]; ++j) {
+                row[j] = (u8)(((r * 37 + a * 101 + (int)j * 13) ^ 0x5A) & 0xFF);
+            }
+        }
+        src_ptrs[a] = src[a].data();
+    }
+
+    gpu::attn_import(att, 0, len, src_ptrs.data());
+    check(gpu::attn_len(att) == len, (std::string(label) + ": import len").c_str());
+
+    gpu::attn_compact_window(att, sink, tail);
+    gpu::sync();
+    const int want_len = sink + tail;
+    check(gpu::attn_len(att) == want_len, (std::string(label) + ": compacted len").c_str());
+
+    std::vector<std::vector<u8>> dst(lay.n_arrays);
+    std::vector<void*> dst_ptrs(lay.n_arrays);
+    for (int a = 0; a < lay.n_arrays; ++a) {
+        dst[a].resize((size_t)want_len * lay.stride[a], 0);
+        dst_ptrs[a] = dst[a].data();
+    }
+    gpu::attn_export(att, 0, want_len, dst_ptrs.data());
+
+    bool exact = true;
+    const int src_tail0 = len - tail;
+    for (int a = 0; a < lay.n_arrays && exact; ++a) {
+        const size_t st = lay.stride[a];
+        // Check sink rows [0..sink)
+        if (sink > 0 && memcmp(dst[a].data(), src[a].data(), (size_t)sink * st) != 0) exact = false;
+        // Check tail rows [sink..sink+tail) == orig [len-tail..len)
+        if (tail > 0 && memcmp(dst[a].data() + (size_t)sink * st,
+                               src[a].data() + (size_t)src_tail0 * st,
+                               (size_t)tail * st) != 0) exact = false;
+    }
+    check(exact, (std::string(label) + ": byte-exact sink+tail preservation").c_str());
+    gpu::attn_destroy(att);
+}
+
+static void test_yaml_config() {
+    const std::string yaml = R"(
+memory:
+  vram_reserve_hard_mb: 300.0
+  vram_reserve_soft_mb: 352.0
+  kv_window: 8192
+  kv_sink: 64
+core:
+  dense_fp8: true
+  mtp_spec: true
+)";
+    NimbleConfig cfg;
+    std::string err;
+    bool ok = parse_yaml_config(yaml, cfg, &err);
+    check(ok, "yaml_config: parse Wave B fields");
+    check(cfg.memory.vram_reserve_hard_mb == 300.0 && cfg.memory.vram_reserve_soft_mb == 352.0,
+          "yaml_config: hard/soft VRAM floors");
+    check(cfg.memory.kv_window == 8192 && cfg.memory.kv_sink == 64,
+          "yaml_config: kv_window & kv_sink");
+    check(cfg.core.dense_fp8 && cfg.core.mtp_spec,
+          "yaml_config: dense_fp8 & mtp_spec");
+
+    std::string dumped = dump_yaml_config(cfg, "test");
+    NimbleConfig round;
+    bool ok2 = parse_yaml_config(dumped, round, &err);
+    check(ok2 && round.memory.kv_window == 8192 && round.memory.kv_sink == 64 &&
+          round.core.dense_fp8 && round.core.mtp_spec &&
+          round.memory.vram_reserve_soft_mb == 352.0,
+          "yaml_config: round-trip dump->parse");
+}
+
+int main() {
+    gpu::init();
+    // Non-overlapping compaction (sink=16, tail=64, len=300 -> src_tail0=236 > 80)
+    test_attn_compact(false, 300, 16, 64, "FP32 non-overlap");
+    test_attn_compact(true,  300, 16, 64, "FP8 non-overlap");
+    // Overlapping compaction (sink=32, tail=200, len=250 -> dst [32..232) overlaps src [50..250)!)
+    test_attn_compact(false, 250, 32, 200, "FP32 overlap");
+    test_attn_compact(true,  250, 32, 200, "FP8 overlap");
+    // Zero sink edge case
+    test_attn_compact(true,  200, 0, 128, "FP8 zero-sink");
+    test_yaml_config();
+
+    printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

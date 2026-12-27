@@ -37,8 +37,8 @@ static const char* GDP_SRC = R"CUDA(
 #define CTOT (GH * NCH)                      /* all conv channels */
 #define QSTR (CTOT + GH * GDV)               /* row width of qkvg */
 #define DSTR (GH + GH * GR)                  /* row width of db */
-/* GPAIR (gdp_step_pair): rows of any stride, and a copy of the state as it is after the first token */
-#if GPAIR
+/* GPAIR / GROWS: rows of any stride, and in-kernel snapshots of state after intermediate tokens */
+#if GPAIR || GROWS
 #define QROW ((size_t)qstr)
 #define DROW ((size_t)dstr)
 #else
@@ -80,6 +80,8 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
                                     const float* __restrict__ onorm, int B, float eps, const unsigned* run_if, AheadArg ah
 #if GPAIR
                                     , const int qstr, const int dstr, float* __restrict__ S0, float* __restrict__ hist0
+#elif GROWS
+                                    , const int qstr, const int dstr, float* __restrict__ snap_base, unsigned long long snap_stride
 #endif
                                     )
 {
@@ -235,6 +237,8 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
                         Sh[(size_t)i * GDK + j] = v;
 #if GPAIR
                         if (b == 0) S0[(size_t)h * GDV * GDK + (size_t)i * GDK + j] = v;
+#elif GROWS
+                        if (b + 1 < B) snap_base[(size_t)b * (size_t)snap_stride + (size_t)h * GDV * GDK + (size_t)i * GDK + j] = v;
 #endif
 #endif
                     }
@@ -271,6 +275,29 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
                     hist0[(size_t)c * (GW - 1) + j] = j == GW - 2 ? qkvg[c] : hist[(size_t)c * (GW - 1) + j + 1];
             }
         }
+#elif GROWS
+        if (b + 1 < B) {
+            float* const sS = snap_base + (size_t)b * (size_t)snap_stride;
+            float* const sH = sS + (size_t)GH * GDV * GDK;
+#if SREG
+            for (int pass = 0; pass < NPASS; pass++)
+                for (int jj = 0; jj < GCPT; jj++) {
+                    const int i = pass * RPP + r0, j = c0 + GTPR * jj;
+                    if (i < GDV && INB(j)) sS[(size_t)h * GDV * GDK + (size_t)i * GDK + j] = sr[pass * GCPT + jj];
+                }
+#endif
+            for (int lc = t; lc < NCH; lc += GT) {
+                int c;
+                if (lc < GDK)                 c = h * GDK + lc;
+                else if (lc < GDK + GR * GDK) c = GH * GDK + h * GR * GDK + (lc - GDK);
+                else                          c = GH * GDK + GH * GR * GDK + h * GR * GDV + (lc - GDK - GR * GDK);
+                for (int j = 0; j < GW - 1; j++) {
+                    const int fb = (b + 1) - (GW - 1) + j;
+                    const float f = fb >= 0 ? qkvg[fb * QROW + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
+                    sH[(size_t)c * (GW - 1) + j] = f;
+                }
+            }
+        }
 #endif
         // no barrier needed here: phase 1 of the next token writes sM/sGate only, sZ is rewritten after two barriers
     }
@@ -299,7 +326,7 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
 
 struct GdpCore {
     GdpDims d;
-    Fn fn = nullptr, fn_pair = nullptr;      // fn_pair: compiled by the first gdp_step_pair
+    Fn fn = nullptr, fn_pair = nullptr, fn_rows = nullptr;
     int threads = 0;
     int tpr = 0, cpt = 0;                    // row split of gdp_step (prefill reuses it: same summation order)
     Fn pf_prep = nullptr, pf_scan = nullptr, pf_norm = nullptr, pf_hist = nullptr;   // compiled on first prefill
@@ -312,12 +339,13 @@ struct GdpCore {
 
 static int pow2ceil(int x) { int p = 1; while (p < x) p <<= 1; return p; }
 
-static Module* gdp_module(const GdpDims& d, int T, int tpr, int cpt, bool pair = false) {
+static Module* gdp_module(const GdpDims& d, int T, int tpr, int cpt, int mode = 0) {
     static std::map<std::string, Module*> cache;
     std::vector<std::string> defs = {
         strf("GH=%d", d.heads), strf("GDK=%d", d.dk), strf("GDV=%d", d.dv), strf("GR=%d", d.r), strf("GW=%d", d.conv),
         strf("GT=%d", T), strf("GTPR=%d", tpr), strf("GCPT=%d", cpt)};
-    if (pair) defs.push_back("GPAIR=1");
+    if (mode == 1) defs.push_back("GPAIR=1");
+    else if (mode == 2) defs.push_back("GROWS=1");
     std::string key;
     for (auto& s : defs) key += s + ";";
     auto it = cache.find(key);
@@ -410,7 +438,7 @@ void gdp_step(GdpCore* g, dptr qkvg, dptr db, dptr y, int B) {
 void gdp_step_pair(GdpCore* g, dptr qkvg, dptr db, dptr y, int qkvg_stride, int db_stride, dptr S0, dptr hist0) {
     if (!qkvg || !db || !y || !S0 || !hist0) die("gdp_step_pair: null device pointer");
     if (qkvg_stride < g->d.qkvg_cols() || db_stride < g->d.db_cols()) die("gdp_step_pair: strides %d / %d", qkvg_stride, db_stride);
-    if (!g->fn_pair) g->fn_pair = function(gdp_module(g->d, g->threads, g->tpr, g->cpt, true), "gdp_step");
+    if (!g->fn_pair) g->fn_pair = function(gdp_module(g->d, g->threads, g->tpr, g->cpt, 1), "gdp_step");
     f32 eps = g->d.norm_eps;
     int B = 2;
     dptr ri = run_if();
@@ -419,6 +447,22 @@ void gdp_step_pair(GdpCore* g, dptr qkvg, dptr db, dptr y, int qkvg_stride, int 
     if (!extra) ah.first = g->d.heads;
     launch1(g->fn_pair, (u32)(g->d.heads + extra), (u32)g->threads, qkvg, db, y, g->S, g->hist, g->conv, g->negA, g->dtb, g->onorm, B, eps, ri, ah, qkvg_stride,
             db_stride, S0, hist0);
+}
+
+void gdp_step_rows(GdpCore* g, dptr qkvg, dptr db, dptr y, int B, int qkvg_stride, int db_stride,
+                   dptr snap_base, size_t snap_stride_floats) {
+    if (B < 1 || B > 8) die("gdp_step_rows: B=%d outside 1..8", B);
+    if (!qkvg || !db || !y || (B > 1 && !snap_base)) die("gdp_step_rows: null device pointer");
+    if (qkvg_stride < g->d.qkvg_cols() || db_stride < g->d.db_cols()) die("gdp_step_rows: strides %d / %d", qkvg_stride, db_stride);
+    if (!g->fn_rows) g->fn_rows = function(gdp_module(g->d, g->threads, g->tpr, g->cpt, 2), "gdp_step");
+    f32 eps = g->d.norm_eps;
+    dptr ri = run_if();
+    AheadArg ah;
+    const int extra = ahead_take(&ah, g->d.heads, g->threads);
+    if (!extra) ah.first = g->d.heads;
+    unsigned long long sstr = (unsigned long long)snap_stride_floats;
+    launch1(g->fn_rows, (u32)(g->d.heads + extra), (u32)g->threads, qkvg, db, y, g->S, g->hist, g->conv, g->negA, g->dtb, g->onorm, B, eps, ri, ah,
+            qkvg_stride, db_stride, snap_base, sstr);
 }
 
 void gdp_reset(GdpCore* g) {

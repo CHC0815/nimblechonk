@@ -1293,6 +1293,28 @@ void attn_truncate(AttCore* a, int len) {
     a->len = len;
 }
 
+void attn_compact_window(AttCore* a, int sink_tokens, int keep_tail) {
+    if (a->lent) die("attn_compact_window: core uses lent cache memory");
+    if (sink_tokens < 0 || keep_tail < 0) die("attn_compact_window: negative sink=%d / tail=%d", sink_tokens, keep_tail);
+    const int new_len = sink_tokens + keep_tail;
+    if (new_len >= a->len) return;
+    const int src0 = a->len - keep_tail;
+    const int dst0 = sink_tokens;
+    const int shift = src0 - dst0; // > 0
+    if (keep_tail > 0 && shift > 0) {
+        for (int x = 0; x < a->narr; ++x) {
+            const CacheArr& r = a->arr[x];
+            for (int off = 0; off < keep_tail; off += shift) {
+                const int cnt = std::min(shift, keep_tail - off);
+                copy(r.p + (size_t)(dst0 + off) * r.stride,
+                     r.p + (size_t)(src0 + off) * r.stride,
+                     (size_t)cnt * r.stride);
+            }
+        }
+    }
+    a->len = new_len;
+}
+
 const AttDims& attn_dims(const AttCore* a) { return a->d; }
 const AttOpts& attn_opts(const AttCore* a) { return a->o; }
 int attn_max_ctx(const AttCore* a) { return a->max_ctx; }

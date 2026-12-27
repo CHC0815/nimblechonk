@@ -103,6 +103,7 @@ struct CpuExperts {
     // evaluate_each_start for two inputs r0, r1 (ek::Pool::evaluate_pair_start): y[2 k + i] = the row of record k for input i,
     // null = not wanted. ak != nullptr: every record is of the second layout. Joined by evaluate_each_join.
     void evaluate_pair_start(const f32* r0, const f32* r1, const u8* const* records, const ek::AltKernel* ak, int n, f32* const* y);
+    void evaluate_batch_start(const f32* const* rs, int B, const u8* const* records, const ek::AltKernel* ak, int n, f32* const* y);
     // ek::Pool::warm / warm_resume: memory the idle helpers prefetch (time only; nothing on the generic path)
     void warm(const ek::WarmRange* r, int n);
     void warm_stop();
@@ -120,6 +121,8 @@ struct CpuExperts {
     bool fast_ = false;
     bool started_ = false;                                  // evaluate_each_start without its join yet
     const f32* st_r1_ = nullptr;                            // ... its second input (evaluate_pair_start)
+    const f32* const* st_rs_ = nullptr;
+    int st_B_ = 0;
     const f32* st_r_ = nullptr;                             // generic path: the started call, evaluated in the join
     const u8* const* st_rec_ = nullptr;
     int st_n_ = 0;

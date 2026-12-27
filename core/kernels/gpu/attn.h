@@ -140,6 +140,9 @@ void attn_append_rows(AttCore*, dptr qkv, dptr ikw, int M, int pos0);
 void attn_reset(AttCore*);
 int  attn_len(AttCore*);                                      // rows currently cached
 void attn_truncate(AttCore*, int len);                        // drop rows >= len (rollback); len <= attn_len(). Keeps the memory.
+// DuoAttention / StreamingLLM Sink+Window compaction: keeps rows [0..sink_tokens) + [len-keep_tail..len) via
+// overlap-safe GPU D2D copies and sets attn_len() = sink_tokens + keep_tail (bounds KV VRAM at long context!).
+void attn_compact_window(AttCore*, int sink_tokens, int keep_tail);
 void attn_destroy(AttCore*);
 
 const AttDims& attn_dims(const AttCore*);

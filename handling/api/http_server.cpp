@@ -275,6 +275,8 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     ram_reserve_soft_gib = std::max(ram_reserve_hard_gib, cfg.memory.ram_reserve_soft_gib);
     vram_reserve_hard_mb = std::max(0.0, cfg.memory.vram_reserve_hard_mb);
     vram_reserve_soft_mb = std::max(vram_reserve_hard_mb, cfg.memory.vram_reserve_soft_mb);
+    kv_window = std::max(0, cfg.memory.kv_window);
+    kv_sink = std::max(0, cfg.memory.kv_sink);
     cpu_hard_cap_pct = std::clamp(cfg.core.cpu_hard_cap_pct, 10, 100);
     cpu_soft_cap_pct = std::clamp(cfg.core.cpu_soft_cap_pct, 10, cpu_hard_cap_pct);
 
@@ -343,6 +345,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.verbose = !cfg.core.quiet;
     eo.sched = 1;
     eo.fuse = true;
+    eo.dense_fp8 = cfg.core.dense_fp8;
     eo.fuse_db = cfg.core.fuse_db;
     eo.rank_sum = true;
     eo.regrow = true;
@@ -386,12 +389,14 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
         dflash_cfg.miss_gate = cfg.dflash2.miss_gate;
         dflash_cfg.tap_mode = cfg.dflash2.tap_mode;
         dflash_cfg.use_selector = cfg.dflash2.use_selector;
+        dflash_cfg.selector_top_k = cfg.dflash2.selector_top_k;
         eo.dflash_taps = true;
         eo.dflash_tap_mode = dflash_cfg.tap_mode;
         eo.dflash_tap_cap = dflash_cfg.tap_cap;
         eo.max_rows = std::max(eo.max_rows, std::clamp(dflash_cfg.verify_k, 2, 8));
         eo.mtp = false;
         eo.two_rows = false;
+        eo.draft_head = false; // frees 160 MB VRAM (~48 more hot VRAM expert slots) when DFlash2 handles drafting
         mtp_spec.on = false;
         dflash.reset(new DFlash2Gen());
     }
@@ -574,7 +579,7 @@ void Runtime::enforce_resource_guardrails() {
                            avail_gib, ram_reserve_hard_gib, ev);
             }
             io.host_keep_ram_gb = std::max(io.host_keep_ram_gb, ram_reserve_hard_gib);
-        } else if (avail_gib < ram_reserve_soft_gib && radix.checkpoints.size() > 1) {
+        } else if (avail_gib < ram_reserve_soft_gib && radix.stateful_node_count() > 1) {
             std::string spill_note;
             if (eng && radix.opts.disk_spillover) {
                 radix.spill_live_to_disk(*eng, &spill_note);
@@ -613,6 +618,31 @@ void Runtime::enforce_resource_guardrails() {
     if (eng && eo.vram_floor > 0) {
         eng->keep_floor();
     }
+}
+
+bool Runtime::maybe_compact_kv_window() {
+    if (!eng || kv_window <= 0 || eng->pos() < kv_window) return false;
+    const int old_pos = eng->pos();
+    const int sink = std::clamp(kv_sink, 0, kv_window / 2);
+    const int new_pos = eng->compact_kv_window(kv_window, kv_sink);
+    if (new_pos >= old_pos) return false;
+    const int keep_tail = new_pos - sink;
+    if ((int)radix.kv_ids.size() == old_pos && keep_tail > 0) {
+        std::vector<int> compacted;
+        compacted.reserve((size_t)new_pos);
+        compacted.insert(compacted.end(), radix.kv_ids.begin(), radix.kv_ids.begin() + sink);
+        compacted.insert(compacted.end(), radix.kv_ids.end() - keep_tail, radix.kv_ids.end());
+        radix.kv_ids.swap(compacted);
+    } else if ((int)radix.kv_ids.size() > new_pos) {
+        radix.kv_ids.resize((size_t)new_pos);
+    }
+    radix.last_conv.eos = false;
+    if (dflash) dflash->reset();
+    if (eo.verbose) {
+        server_log("kv-window: compacted KV cache %d -> %d tokens (sink=%d, tail=%d; 45 GDP recurrent states preserved)",
+                   old_pos, new_pos, sink, keep_tail);
+    }
+    return true;
 }
 
 void Runtime::save_usage() {
@@ -752,7 +782,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                                    const SamplerParams& sp, int max_new, bool save_ckpt,
                                    Telemetry* tele, const std::function<bool(int)>& on_token,
                                    const std::function<void(int, int)>& on_prefill_progress,
-                                   const std::function<bool()>& is_cancelled) {
+                                   const std::function<bool()>& is_cancelled,
+                                   size_t sys_anchor) {
     RunResult res;
     res.n_prompt = (int)ids.size();
     res.n_cached = (int)common;
@@ -783,36 +814,79 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tp;
 
     size_t first = 0;
-    int n_pass = (int)feed.size() - 1;
     // Hard RAM guardrail: refuse oversized layer-major ingest if MemAvailable < ram_reserve_hard_gib
     const double mem_avail_gib = nc_platform_mem_available_gib();
     const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ram_reserve_hard_gib);
-    if (n_pass >= ingest_min && allow_ingest) {
-        IngestOptions io_run = io;
-        if (on_prefill_progress) io_run.progress = on_prefill_progress;
-        io_run.cancel = [&]() -> bool {
-            if (stop_flag && stop_flag->load()) return true;
-            if (is_cancelled && is_cancelled()) return true;
-            return false;
-        };
-        IngestStats is;
-        int got = eng->ingest(feed.data(), n_pass, io_run, &is);
-        if (io_run.cancel()) {
-            // Engine resets pos()=0 when cancelled mid-ingest; keep Radix & DFlash2 in lockstep
-            radix.kv_ids.clear();
-            if (dflash) dflash->reset();
+
+    auto prefill_chunk = [&](size_t begin_idx, size_t end_idx) -> bool {
+        if (end_idx <= begin_idx) return true;
+        int n_chunk = (int)(end_idx - begin_idx);
+        if (n_chunk >= ingest_min && allow_ingest) {
+            IngestOptions io_run = io;
+            if (on_prefill_progress) io_run.progress = on_prefill_progress;
+            io_run.cancel = [&]() -> bool {
+                if (stop_flag && stop_flag->load()) return true;
+                if (is_cancelled && is_cancelled()) return true;
+                return false;
+            };
+            IngestStats is;
+            int got = eng->ingest(feed.data() + begin_idx, n_chunk, io_run, &is);
+            if (io_run.cancel()) {
+                radix.kv_ids.clear();
+                if (dflash) dflash->reset();
+                return false;
+            }
+            if (got == n_chunk) {
+                radix.kv_ids.insert(radix.kv_ids.end(),
+                                    feed.begin() + (ptrdiff_t)begin_idx,
+                                    feed.begin() + (ptrdiff_t)end_idx);
+                return true;
+            }
+        } else if (n_chunk >= ingest_min && !allow_ingest) {
+            server_log("guardrail [RAM HARD]: MemAvailable=%.2f GiB < %.1f GiB floor — skipping layer-major ingest, using low-RAM token prefill",
+                       mem_avail_gib, ram_reserve_hard_gib);
+        }
+        std::vector<f32> df_tap_tmp;
+        for (size_t i = begin_idx; i < end_idx; ++i) {
+            if (((i - begin_idx) & 3) == 0 && ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled()))) {
+                return false;
+            }
+            eng->step(feed[i], false);
+            if (dflash && eng->dflash_taps_dev()) {
+                const size_t tw = 5 * (size_t)eng->cfg().dim;
+                df_tap_tmp.resize(tw);
+                gpu::download(df_tap_tmp.data(), eng->dflash_taps_dev(), tw * sizeof(f32));
+                dflash->on_prefill_taps(df_tap_tmp.data(), 1);
+            }
+            radix.kv_ids.push_back(feed[i]);
+        }
+        return true;
+    };
+
+    const size_t n_pass = feed.size() > 0 ? feed.size() - 1 : 0;
+    // Optional system+tools Radix anchor: save a dedicated "root" trie node right at the system+tools boundary
+    // so new chats/subagents sharing the same system prompt + tool schema immediately hit radix-rewind!
+    if (save_ckpt && sys_anchor > common && sys_anchor < ids.size()) {
+        const size_t anchor_feed = sys_anchor - common;
+        if (anchor_feed <= n_pass) {
+            if (!prefill_chunk(0, anchor_feed)) {
+                res.t_prefill = tp.sec();
+                res.t1 = res.t2 = tiers->stats();
+                res.finish_reason = "stop";
+                return res;
+            }
+            radix.save_checkpoint(*eng, "root");
+            first = anchor_feed;
+        }
+    }
+    if (first < n_pass) {
+        if (!prefill_chunk(first, n_pass)) {
             res.t_prefill = tp.sec();
             res.t1 = res.t2 = tiers->stats();
             res.finish_reason = "stop";
             return res;
         }
-        if (got == n_pass) {
-            first = (size_t)n_pass;
-            radix.kv_ids.insert(radix.kv_ids.end(), feed.begin(), feed.begin() + n_pass);
-        }
-    } else if (n_pass >= ingest_min && !allow_ingest) {
-        server_log("guardrail [RAM HARD]: MemAvailable=%.2f GiB < %.1f GiB floor — skipping layer-major ingest, using low-RAM token prefill",
-                   mem_avail_gib, ram_reserve_hard_gib);
+        first = n_pass;
     }
 
     const f32* logits = nullptr;
@@ -827,31 +901,22 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         }
     };
 
-    std::vector<f32> df_tap_tmp;
-    for (size_t i = first; i < feed.size(); ++i) {
-        if ((i & 3) == 0 && ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled()))) {
+    if (first < feed.size()) {
+        if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
             res.t_prefill = tp.sec();
             res.t1 = res.t2 = tiers->stats();
             res.finish_reason = "stop";
             return res;
         }
-        if (i + 1 == feed.size()) step_logits(feed[i]);
-        else {
-            eng->step(feed[i], false);
-            if (dflash && eng->dflash_taps_dev()) {
-                const size_t tw = 5 * (size_t)eng->cfg().dim;
-                df_tap_tmp.resize(tw);
-                gpu::download(df_tap_tmp.data(), eng->dflash_taps_dev(), tw * sizeof(f32));
-                dflash->on_prefill_taps(df_tap_tmp.data(), 1);
-            }
-        }
-        radix.kv_ids.push_back(feed[i]);
+        step_logits(feed.back());
+        radix.kv_ids.push_back(feed.back());
     }
     res.t_prefill = tp.sec();
     res.t1 = tiers->stats();
 
     if (max_new <= 0) {
         if (save_ckpt) radix.save_checkpoint(*eng);
+    maybe_compact_kv_window();
         res.t2 = res.t1;
         return res;
     }
@@ -860,6 +925,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     if (tok_id < 0) tok_id = smp.sample(eng->fetch_logits(), vocab);
 
     if (save_ckpt) radix.save_checkpoint(*eng);
+    maybe_compact_kv_window();
 
     if (tele) {
         double pre_tps = res.t_prefill > 0.0 ? (double)(res.n_prompt - res.n_cached) / res.t_prefill : 0.0;
@@ -965,11 +1031,19 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             int next_id = dg->next(tok_id, max_new - step - 1);
             radix.kv_ids.push_back(tok_id);
             tok_id = next_id;
+            if (kv_window > 0 && eng->pos() >= kv_window) {
+                dg->settle();
+                if ((int)radix.kv_ids.size() > eng->pos()) radix.kv_ids.resize((size_t)eng->pos());
+                maybe_compact_kv_window();
+            }
         } else {
             step_logits(tok_id);
             radix.kv_ids.push_back(tok_id);
             tok_id = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : smp.sample(logits, vocab);
             if (tok_id < 0) tok_id = smp.sample(eng->fetch_logits(), vocab);
+            if (kv_window > 0 && eng->pos() >= kv_window) {
+                maybe_compact_kv_window();
+            }
         }
     }
     if (dg) dg->settle();
@@ -1001,8 +1075,20 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
     size_t common = 0;
     std::string mode;
     std::vector<int> ids = radix.resolve_chat(*eng, dflash.get(), tok, eos_id, msgs, effort, tools_json, common, mode);
+    size_t sys_anchor = 0;
+    if (radix.opts.enabled && common == 0 &&
+        ((!msgs.empty() && msgs[0].role == "system") || !tools_json.empty())) {
+        std::vector<int> hdr;
+        const std::string* sys = (!msgs.empty() && msgs[0].role == "system") ? &msgs[0].content : nullptr;
+        chat_begin(tok, sys, effort, tools_json, hdr);
+        if ((int)hdr.size() >= radix.opts.min_checkpoint_tokens &&
+            hdr.size() < ids.size() &&
+            std::equal(hdr.begin(), hdr.end(), ids.begin())) {
+            sys_anchor = hdr.size();
+        }
+    }
     return run_with_prefix(ids, common, mode, sp, max_new, true, tele, on_token,
-                           on_prefill_progress, is_cancelled);
+                           on_prefill_progress, is_cancelled, sys_anchor);
 }
 
 // =================================================================================================

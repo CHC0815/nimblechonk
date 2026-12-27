@@ -224,18 +224,29 @@ void graphs_clear(bool forget_refusal) {
 bool graph_take(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args) {
     Region& r = t_r;
     if (!r.open || r.paused) return false;
-    if (r.h.empty()) r.batch_key = r.key;
+    if (r.h.empty()) {
+        r.batch_key = r.key;
+        if (r.bytes.capacity() < 65536) { r.bytes.reserve(65536); r.offs.reserve(1024); r.h.reserve(128); }
+    }
     Held h{f, {gx, gy, gz, bx, by, bz, shared_bytes}, {-1, -1, -1}, r.side != Side::none, r.aside, (u32)r.offs.size(), 0, (u32)r.bytes.size(), 0};
-    {
+    // Lock-free thread-local cache of kernel parameter sizes (eliminates 72,000+ mutex locks & hash lookups per pass!)
+    thread_local std::unordered_map<Fn, std::vector<u32>> tls_sizes;
+    const std::vector<u32>* zp = nullptr;
+    auto it = tls_sizes.find(f);
+    if (it != tls_sizes.end()) {
+        zp = &it->second;
+    } else {
         std::lock_guard<std::mutex> lk(g_mu);
-        const std::vector<u32>& z = sizes_of(f);
-        h.n = (u32)z.size();
-        for (u32 i = 0; i < h.n; i++) {
-            const size_t o = r.bytes.size();
-            r.offs.push_back((u32)o);
-            r.bytes.resize(o + ((z[i] + 7u) & ~7u));     // (new bytes are zero: the padding compares equal)
-            memcpy(r.bytes.data() + o, args[i], z[i]);
-        }
+        zp = &tls_sizes.emplace(f, sizes_of(f)).first->second;
+    }
+    const std::vector<u32>& z = *zp;
+    h.n = (u32)z.size();
+    for (u32 i = 0; i < h.n; i++) {
+        const size_t o = r.bytes.size();
+        const size_t sz = (z[i] + 7u) & ~7u;
+        r.offs.push_back((u32)o);
+        r.bytes.resize(o + sz);
+        memcpy(r.bytes.data() + o, args[i], z[i]);
     }
     h.b1 = (u32)r.bytes.size();
     const int me = (int)r.h.size();

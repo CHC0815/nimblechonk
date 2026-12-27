@@ -75,6 +75,10 @@ void moe_sum_rmsnorm_chained_prepare(int k, int n);        // compiles it now: n
 void moe_sum_rmsnorm_pair(dptr yg, dptr yc, const u32* gpu_mask, const f32* w, int k, dptr gain, dptr y, int n, f32 eps, const Bell* bell = nullptr,
                           u32 want = 0, dptr spin = 0);
 
+// B consecutive rows (1 <= B <= 8) in ONE launch behind ONE optional doorbell gate (exact bit parity with per-row moe_sum_rmsnorm).
+void moe_sum_rmsnorm_rows(dptr yg, dptr yc, int B, const u32* gpu_mask, const f32 (*w)[32], int k, dptr gain, dptr y, int n, f32 eps,
+                          const Bell* bell = nullptr, u32 want = 0, dptr spin = 0);
+
 // Start of a token. Replaces   streams_init(S, e, B, H) ; residual(S, B, H, 0, 0, 0, 0, reads, n_reads, eps)
 // by one launch: S[b][s][c] = e[b][c] for s = 0..2, then the n_reads (0..4) reads of linear.h's residual() taken from
 // those streams. e must not overlap S; outputs must not overlap S, e, gains or each other.
@@ -136,5 +140,9 @@ void nop_kernels(int n);
 size_t cand_scratch_bytes(int n);
 size_t cand_out_bytes(int cap);
 void logits_cand(dptr x, int n, f32 delta, dptr scratch, dptr out, int cap);
+
+// Fast 2-stage batched argmax across B rows of x[B][n]: writes B pairs {u32 id, u32 val_bits} to out_pairs (8*B bytes).
+// Deterministic lower-id tie breaking; NaN never wins.
+void logits_argmax_rows(dptr x, int B, int n, dptr scratch, dptr out_pairs);
 
 } // namespace nc::gpu

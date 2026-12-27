@@ -13,7 +13,7 @@
 namespace nc::gpu {
 namespace {
 
-const int kMaxB = 4;
+const int kMaxB = 8;
 const int kMaxWidth = 65536;
 const int kMaxReads = 4;
 const int kMaxToHost = 1 << 20;    // floats per to_host launch (one thread block copies them: keep the launch short)
@@ -558,6 +558,77 @@ extern "C" __global__ void __launch_bounds__(256) cgather(const unsigned* __rest
         if (pos < (unsigned)cap) pairs[pos] = stage[(size_t)me * CH + j];
     }
 }
+extern "C" __global__ void __launch_bounds__(256) argmax_s1(const float* __restrict__ x, int n, int G,
+                                                            float* __restrict__ pval, unsigned* __restrict__ pid) {
+    __shared__ float sv[8];
+    __shared__ unsigned si[8];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row = blockIdx.y;
+    const int base = blockIdx.x * CH;
+    const float* xr = x + (size_t)row * (size_t)n;
+    float bv = -3.402823466e+38f;
+    unsigned bi = 0xFFFFFFFFu;
+    for (int k = 0; k < CH / 256; ++k) {
+        const int i = base + k * 256 + tid;
+        if (i < n) {
+            const float v = xr[i];
+            if (v == v && (v > bv || (v == bv && (unsigned)i < bi))) { bv = v; bi = (unsigned)i; }
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(FULL, bv, o);
+        const unsigned oi = __shfl_xor_sync(FULL, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = lane < 8 ? sv[lane] : -3.402823466e+38f;
+        bi = lane < 8 ? si[lane] : 0xFFFFFFFFu;
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(FULL, bv, o);
+            const unsigned oi = __shfl_xor_sync(FULL, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            pval[(size_t)row * (size_t)G + blockIdx.x] = bv;
+            pid[(size_t)row * (size_t)G + blockIdx.x] = bi;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) argmax_s2(const float* __restrict__ pval, const unsigned* __restrict__ pid,
+                                                            int G, uint2* __restrict__ out) {
+    __shared__ float sv[8];
+    __shared__ unsigned si[8];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row = blockIdx.x;
+    const float* pv = pval + (size_t)row * (size_t)G;
+    const unsigned* pi = pid + (size_t)row * (size_t)G;
+    float bv = -3.402823466e+38f;
+    unsigned bi = 0xFFFFFFFFu;
+    for (int j = tid; j < G; j += 256) {
+        const float v = pv[j];
+        const unsigned id = pi[j];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(FULL, bv, o);
+        const unsigned oi = __shfl_xor_sync(FULL, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = lane < 8 ? sv[lane] : -3.402823466e+38f;
+        bi = lane < 8 ? si[lane] : 0xFFFFFFFFu;
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(FULL, bv, o);
+            const unsigned oi = __shfl_xor_sync(FULL, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) out[row] = make_uint2(bi, __float_as_uint(bv));
+    }
+}
 )KS";
 
 int func_max_threads(Fn f) {
@@ -845,29 +916,47 @@ void signal_host(dptr flag_dev, u32 seq) {
 // ---- GPU candidate selection for sampling
 static const int kCandChunk = 2048;
 static const int kCandMaxN = 1 << 24;
-static Fn g_cmax = nullptr, g_ccomp = nullptr, g_cgather = nullptr;
+static Fn g_cmax = nullptr, g_ccomp = nullptr, g_cgather = nullptr, g_amax1 = nullptr, g_amax2 = nullptr;
 static int cand_blocks(int n) { return (n + kCandChunk - 1) / kCandChunk; }
 size_t cand_scratch_bytes(int n) {
     const size_t G = (size_t)cand_blocks(n);
     return ((G * 8 + 15) & ~(size_t)15) + G * (size_t)kCandChunk * 8;
 }
 size_t cand_out_bytes(int cap) { return 16 + (size_t)(cap > 0 ? cap : 0) * 8; }
+static void cand_init() {
+    if (g_cmax) return;
+    Module* m = compile("small_cand", CAND_SRC);
+    g_cmax = function(m, "cmax");
+    g_ccomp = function(m, "ccomp");
+    g_cgather = function(m, "cgather");
+    g_amax1 = function(m, "argmax_s1");
+    g_amax2 = function(m, "argmax_s2");
+}
 void logits_cand(dptr x, int n, f32 delta, dptr scratch, dptr out, int cap) {
     if (n < 1 || n > kCandMaxN) die("logits_cand: n = %d outside 1..%d", n, kCandMaxN);
     if (!x || !scratch || !out) die("logits_cand: null pointer");
     if (cap < 0) die("logits_cand: cap = %d", cap);
     if (!(delta <= 0.0f)) die("logits_cand: delta = %g must be <= 0", (double)delta);
-    if (!g_cmax) {
-        Module* m = compile("small_cand", CAND_SRC);
-        g_cmax = function(m, "cmax");
-        g_ccomp = function(m, "ccomp");
-        g_cgather = function(m, "cgather");
-    }
+    cand_init();
     int G = cand_blocks(n);
     dptr pmax = scratch, cnt = scratch + (dptr)G * 4, stage = scratch + (dptr)(((size_t)G * 8 + 15) & ~(size_t)15);
     launch1(g_cmax, (u32)G, 256, x, n, pmax);
     launch1(g_ccomp, (u32)G, 256, x, n, pmax, G, delta, cnt, stage, out);
     launch1(g_cgather, (u32)G, 256, cnt, G, stage, out, cap);
+}
+
+void logits_argmax_rows(dptr x, int B, int n, dptr scratch, dptr out_pairs) {
+    if (B < 1 || B > kMaxB) die("logits_argmax_rows: B = %d outside 1..%d", B, kMaxB);
+    if (n < 1 || n > kCandMaxN) die("logits_argmax_rows: n = %d outside 1..%d", n, kCandMaxN);
+    if (!x || !scratch || !out_pairs) die("logits_argmax_rows: null pointer");
+    cand_init();
+    int G = cand_blocks(n);
+    dptr pval = scratch;
+    dptr pid = scratch + (dptr)(((size_t)B * (size_t)G * 4 + 15) & ~(size_t)15);
+    void* a1[] = {&x, &n, &G, &pval, &pid};
+    launch(g_amax1, (u32)G, (u32)B, 1, 256, 1, 1, 0, a1);
+    void* a2[] = {&pval, &pid, &G, &out_pairs};
+    launch(g_amax2, (u32)B, 1, 1, 256, 1, 1, 0, a2);
 }
 
 // ---- two rows (small.h moe_sum_rmsnorm_pair): the arithmetic of moes / moeg for each row, both in one thread block, so that one
@@ -1024,6 +1113,137 @@ void moe_sum_rmsnorm_pair(dptr yg, dptr yc, const u32* gpu_mask, const f32* w, i
         sleep_ns = bell->sleep_ns;
     }
     void* args[] = {&yg, &yc, &wt, &k, &gain, &y, &n, &eps, &bd, &want, &limit_ns, &sleep_ns, &rd, &sd, &spin, &ah};
+    launch(kf.f, (u32)(1 + extra), 1, 1, (u32)T, 1, 1, 0, args);
+}
+
+static const char* MOER_SRC = R"KS(
+#define WARPSUM(t) for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+typedef unsigned long long u64;
+struct WtsR { float w[8][32]; unsigned mask[8]; };
+__device__ __forceinline__ u64 gtime() { u64 t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+__device__ __forceinline__ unsigned ld_acq_sys(const unsigned* p) { unsigned v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ float ld_sys(const float* p) { float v; asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ void st_rlx_sys(unsigned* p, unsigned v) { asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
+extern "C" __global__ void __launch_bounds__(1024) moer(const float* yg, const float* yc, int B, WtsR wt, int k, const float* g, float* y, int n, float eps,
+                                                        const unsigned* bell, unsigned want, u64 limit_ns, int sleep_ns, unsigned* run, unsigned* res,
+                                                        unsigned* spin
+#if AHEAD
+                                                        , AheadArg ah
+#endif
+                                                        ) {
+#if AHEAD
+    if (!bell && ahead_block(ah)) return;
+    if ((int)blockIdx.x >= ah.first) {
+        __shared__ unsigned go;
+        const unsigned step = ah.blocks * blockDim.x;
+        unsigned i = (blockIdx.x - ah.first) * blockDim.x + threadIdx.x, acc = 0;
+        int r = 0;
+        for (;;) {
+            for (int j = 0; j < ah.loads; ++j) {
+                while (r < 4 && i >= ah.n[r]) { i -= ah.n[r]; ++r; }
+                if (r < 4) { unsigned v; asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ah.p[r] + 32ull * i)); acc ^= v; i += step; }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) { unsigned s; asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(s) : "l"(run + 1) : "memory"); go = s != want && r < 4; }
+            if (acc == 0x9E3779B9u) *(volatile unsigned*)(run + 2) = acc;
+            __syncthreads();
+            if (!go) return;
+        }
+    }
+#endif
+    __shared__ float red[8][32];
+    __shared__ float tot[8];
+    __shared__ unsigned ok;
+    const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5, nw = T >> 5;
+    if (bell) {
+        if (tid == 0) {
+            const u64 t0 = gtime();
+            u64 t = t0;
+            unsigned r = 0;
+            for (;;) {
+                if (ld_acq_sys(bell) == want) { r = 1; break; }
+                t = gtime();
+                if (t - t0 >= limit_ns) break;
+                if (sleep_ns > 0) __nanosleep((unsigned)sleep_ns);
+            }
+            t = gtime();
+#if AHEAD
+            asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(run + 1), "r"(want) : "memory");
+#endif
+            *(volatile unsigned*)run = r;
+            const u64 us = (t - t0) / 1000;
+            if (spin) st_rlx_sys(spin, us > 0xFFFFFFFEull ? 0xFFFFFFFEu : (unsigned)us);
+            st_rlx_sys(res, 2u * want + (r ? 0u : 1u));
+            ok = r;
+        }
+        __syncthreads();
+        if (!ok) return;
+    }
+    float q[PER];
+    for (int kk = 0; kk < PER; ++kk) { const int c = tid + kk * T; q[kk] = c < n ? (g ? g[c] : 1.0f) : 0.f; }
+    for (int b = 0; b < B; ++b) {
+        const float* ygb = yg + (size_t)b * k * n;
+        const float* ycb = yc + (size_t)b * k * n;
+        float vb[PER];
+        for (int kk = 0; kk < PER; ++kk) {
+            const int c = tid + kk * T;
+            float t = 0.0f;
+            if (c < n)
+                for (int i = 0; i < k; ++i) {
+                    const float x = ((wt.mask[b] >> i) & 1u) ? ygb[(size_t)i * n + c] : ld_sys(ycb + (size_t)i * n + c);
+                    t = __fadd_rn(t, __fmul_rn(wt.w[b][i], x));
+                }
+            vb[kk] = t;
+        }
+        float ss = 0.f;
+        for (int kk = 0; kk < PER; ++kk) ss = fmaf(vb[kk], vb[kk], ss);
+        WARPSUM(ss)
+        if (lane == 0) red[b][warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float t = lane < nw ? red[b][lane] : 0.f;
+            WARPSUM(t)
+            if (lane == 0) tot[b] = t;
+        }
+        __syncthreads();
+        const float kk2 = 1.0f / sqrtf(tot[b] / (float)n + eps);
+        for (int kk = 0; kk < PER; ++kk) {
+            const int c = tid + kk * T;
+            if (c < n) y[(size_t)b * n + c] = vb[kk] * kk2 * q[kk];
+        }
+    }
+}
+)KS";
+
+static std::vector<KeyFn> g_moer;
+void moe_sum_rmsnorm_rows(dptr yg, dptr yc, int B, const u32* gpu_mask, const f32 (*w)[32], int k, dptr gain, dptr y, int n, f32 eps,
+                          const Bell* bell, u32 want, dptr spin) {
+    if (B < 1 || B > 8) die("moe_sum_rmsnorm_rows: B = %d outside 1..8", B);
+    if (n < 1 || n > kMaxWidth) die("moe_sum_rmsnorm_rows: n = %d outside 1..%d", n, kMaxWidth);
+    if (k < 1 || k > 32) die("moe_sum_rmsnorm_rows: k = %d outside 1..32", k);
+    if (!w || !gpu_mask || !yg || !yc || !y) die("moe_sum_rmsnorm_rows: null argument");
+    const int T = nominal_threads(n);
+    const int per = (n + T - 1) / T;
+    AheadArg ah;
+    const int extra = ahead_take(&ah, 1, T);
+    const KeyFn& kf = get_fn(g_moer, MOER_SRC, "moer", per, 0, 0, extra ? kAheadKey : 0,
+                             [&] { return std::vector<std::string>{strf("PER=%d", per)}; },
+                             [&] { return strf("small_moer_p%d", per); });
+    if (kf.maxt < T) die("moe_sum_rmsnorm_rows: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
+    struct WtsR { f32 w[8][32]; u32 mask[8]; } wt;
+    memset(&wt, 0, sizeof wt);
+    for (int b = 0; b < B; b++) { wt.mask[b] = gpu_mask[b]; for (int i = 0; i < k; i++) wt.w[b][i] = w[b][i]; }
+    dptr bd = 0, rd = 0, sd = 0;
+    unsigned long long limit_ns = 0;
+    int sleep_ns = 0;
+    if (bell) {
+        if (!bell->bell_d || !bell->run_d || !bell->res_d) die("moe_sum_rmsnorm_rows: the doorbell words are not set");
+        if (bell->limit_us < 1 || bell->limit_us > 100000) die("moe_sum_rmsnorm_rows: limit %u us outside 1..100000", bell->limit_us);
+        bd = bell->bell_d; rd = bell->run_d; sd = bell->res_d;
+        limit_ns = (unsigned long long)bell->limit_us * 1000ull;
+        sleep_ns = bell->sleep_ns;
+    }
+    void* args[] = {&yg, &yc, &B, &wt, &k, &gain, &y, &n, &eps, &bd, &want, &limit_ns, &sleep_ns, &rd, &sd, &spin, &ah};
     launch(kf.f, (u32)(1 + extra), 1, 1, (u32)T, 1, 1, 0, args);
 }
 

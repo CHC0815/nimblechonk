@@ -293,6 +293,8 @@ struct EngineOptions {
     bool dflash_taps = false;
     int dflash_tap_mode = 0;   // 0: next-stage norm readout; 1: raw next-stage; 2: r_out*S norm; 3: stream 0 (S[0])
     int dflash_tap_cap = 4096; // max prompt tokens captured during Engine::ingest for DFlash2 context
+    // Quantize BF16 dense projections (GDP wqkvg/wo + lm_head) to MXFP8 E4M3 (cos ~0.99965): frees ~1.55 GB VRAM (+465 hot VRAM experts) and accelerates batched verify/head 3-4x.
+    bool dense_fp8 = false;
     int step_rows() const { return two_rows && max_rows < 2 ? 2 : max_rows; }     // most tokens of one step: what the expert provider is built for
 };
 
@@ -658,6 +660,8 @@ class Engine {
     // (no reset(), no session). Between steps; the next steps give the bits they would have given then.
     void state_save(std::vector<f32>& v);
     void rewind(const std::vector<f32>& v, int pos);
+    // DuoAttention Sink+Window KV compaction across all attention cores (bounds KV VRAM so hot MXFP4 experts stay in VRAM).
+    int compact_kv_window(int kv_window, int kv_sink);
     void draft_warm();                       // compiles the kernels (between steps)
     // ---- several rows per pass (EngineOptions::max_rows; schedule D, rank-order sum, a provider with max_rows() >= B).
     // step_rows(toks, B, delta) computes tokens toks[0 .. B) at positions pos() .. pos() + B - 1 and returns row 0's

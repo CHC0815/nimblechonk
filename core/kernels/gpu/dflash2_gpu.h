@@ -189,6 +189,8 @@ class DFlash2Gpu {
 
     Weight upload_weight(const SafeTensorsFile& st, const std::string& name, int rows, int cols);
     void release_weight(Weight& w);
+    void quant_x_q8(dptr x, int M, int cols);
+    void linear_q8(const Weight& w, dptr y, int M);
     void linear(const Weight& w, dptr x, dptr y, int M);
     void ensure_scratch(int max_ctx_chunk, int max_B_d);
 
@@ -225,6 +227,8 @@ class DFlash2Gpu {
     dptr scr_gate_ = 0;     // [scr_bd_cap, I]
     dptr scr_up_ = 0;       // [scr_bd_cap, I]
     dptr scr_down_ = 0;     // [scr_bd_cap, H]
+    dptr scr_xq_ = 0;       // pre-quantized Q8_0 X buffer: [max_M, max_nb, 9] u32 (36B/block)
+    size_t scr_xq_bytes_ = 0;
 };
 
 } // namespace nc::gpu

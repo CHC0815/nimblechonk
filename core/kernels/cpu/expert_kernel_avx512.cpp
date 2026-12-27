@@ -3,6 +3,7 @@
 // under NC_MARCH=znver5 it compiles with the exact same -march=znver5 flags as v1.0.1.
 #include "expert_kernel_avx512.h"
 
+#include <cstdlib>
 #include <cstring>
 
 #pragma clang fp contract(off)
@@ -60,10 +61,37 @@ EK_INLINE __m512 w1_group_f32(const uint8_t* gp, const float* x) {
 
 EK_INLINE __m512i bcast4(const int8_t* p) { int v; std::memcpy(&v, p, 4); return _mm512_set1_epi32(v); }
 
+static inline bool ek_fast_q8_w1() {
+    static const bool on = []() {
+        const char* e = std::getenv("NC_EXACT_W1");
+        return !(e && e[0] == '1');
+    }();
+    return on;
+}
+
 EK_INLINE __m512 w1_group_i24(const uint8_t* gp, const XDigits& xq) {
     const __m512i T1 = _mm512_load_si512(TBL1.v);
     const __m512i M0F = _mm512_set1_epi8(0x0F);
     __m512 z = _mm512_setzero_ps();
+    if (ek_fast_q8_w1()) {
+        const __m512 M16 = _mm512_set1_ps(65536.0f);
+        for (int b = 0; b < NB1; b++) {
+            const uint8_t* t = gp + w1_tile_off(b);
+            __m512i l2 = _mm512_set1_epi32(xq.corr[2][b]);
+            __m512i h2 = _mm512_setzero_si512();
+            for (int q = 0; q < 4; q++) {
+                const __m512i v = _mm512_loadu_si512(t + 64 * q);
+                const __m512i wl = _mm512_shuffle_epi8(T1, _mm512_and_si512(v, M0F));
+                const __m512i wh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(v, 4), M0F));
+                const int o = 32 * b + 8 * q;
+                l2 = _mm512_dpbusd_epi32(l2, wl, bcast4(xq.d[2] + o));
+                h2 = _mm512_dpbusd_epi32(h2, wh, bcast4(xq.d[2] + o + 4));
+            }
+            const __m512 scale_x = _mm512_mul_ps(_mm512_set1_ps(xq.half_step[b]), M16);
+            z = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(l2, h2)), scale_x), scale16(gp + w1_scale_off(b)), z);
+        }
+        return z;
+    }
     for (int b = 0; b < NB1; b++) {
         const uint8_t* t = gp + w1_tile_off(b);
         __m512i l0 = _mm512_set1_epi32(xq.corr[0][b]), l1 = _mm512_set1_epi32(xq.corr[1][b]), l2 = _mm512_set1_epi32(xq.corr[2][b]);

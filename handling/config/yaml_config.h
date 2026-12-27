@@ -22,9 +22,11 @@ struct NimbleConfig {
         double ram_reserve_hard_gib = 3.0;   // HARD floor: always keep >= 3.0 GiB MemAvailable free
         double ram_reserve_soft_gib = 4.0;   // SOFT target: evict RAM radix checkpoints when MemAvailable dips below
         double vram_reserve_hard_mb = 300.0; // HARD NVML floor (EngineOptions::vram_floor): >= 300 MiB free on GPU
-        double vram_reserve_soft_mb = 512.0; // SOFT reserve (EngineOptions::vram_reserve & vram_headroom)
+        double vram_reserve_soft_mb = 352.0; // SOFT reserve (EngineOptions::vram_reserve & vram_headroom)
         double vram_gb = 0.0;                // 0 = auto-fill remaining VRAM; >0 = explicit cap
         int max_ctx = 262144;                // Context window (up to 1048576)
+        int kv_window = 0;                   // DuoAttention Sink+Window KV cap (0 = off / full 256K DSA; e.g. 16384 bounds KV VRAM)
+        int kv_sink = 64;                    // Attention sink tokens preserved at pos 0 when kv_window > 0
         bool kv_fp8 = true;
         bool iq_fp8 = true;
         bool kv_grow = true;
@@ -34,6 +36,7 @@ struct NimbleConfig {
     // [core]
     struct {
         bool pack12 = true;               // 12-bit lossless BF16 dense packing
+        bool dense_fp8 = false;           // Quantize BF16 GDP/head dense matrices to MXFP8 E4M3 (~1.55 GB VRAM freed -> +465 VRAM experts)
         bool fuse_db = true;
         bool head2 = true;                // Two-pass certified output head
         bool draft_head = true;           // Certified 2-bit speculative output head
@@ -99,7 +102,7 @@ struct NimbleConfig {
         int tap_mode = 0;                 // 0..3
         double miss_gate = 2.5;           // Auto-bypass when rolling SSD misses/tok > miss_gate (0 = off)
         bool use_selector = true;
-        int selector_top_k = 32;
+        int selector_top_k = 16;
     } dflash2;
 
     // [radix]

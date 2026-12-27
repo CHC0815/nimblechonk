@@ -1,12 +1,13 @@
-// radix_cache.h — Hybrid Radix State Cache + Message-Level Continuation + NVMe Spillover for NimbleChonk.
+// radix_cache.h — Multi-Branch Compressed-Edge Radix Trie + Message-Level Continuation + NVMe Spillover.
 // 5-tier prefix lookup:
 //   1. msg-continue  (skips full prompt re-tokenization; resilient to reasoning stripping)
 //   2. exact-prefix  (live engine KV matches prompt prefix)
-//   3. radix-rewind  (deepest matching GDP mixer-state checkpoint in host RAM)
-//   3.5 nvme-radix   (O_DIRECT + CRC session restore from NVMe spillover cache)
+//   3. radix-rewind  (deepest matching GDP mixer-state node in the multi-branch Radix Trie)
+//   3.5 nvme-radix   (O_DIRECT + CRC session restore from NVMe spillover cache for diverged branches)
 //   4. cold-reset    (clean reset when no prefix matches)
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,7 +23,7 @@ namespace nc {
 struct RadixOptions {
     bool enabled = true;
     bool msg_continue = true;
-    int max_checkpoints = 8;          // ~30.2 MB host RAM per GDP mixer-state checkpoint
+    int max_checkpoints = 8;          // ~30.2 MB host RAM per stateful Radix Trie node
     int min_checkpoint_tokens = 64;
     int checkpoint_stride = 128;
     bool disk_spillover = true;       // Tier 3.5 NVMe session spillover via session_save/session_load
@@ -48,12 +49,17 @@ struct SavedConv {
     bool eos = false;
 };
 
-struct StateCheckpoint {
-    std::vector<int> ids;
-    std::vector<f32> state; // GDP mixer state from Engine::state_save
+struct RadixNode {
+    std::vector<int> edge_ids; // compressed token edge from parent -> this node
+    size_t depth = 0;          // total prefix length from root to this node
+    std::vector<f32> state;    // optional GDP mixer state snapshot (empty = internal routing node)
     u64 hits = 0;
     u64 last_used = 0;
     std::string label;
+    RadixNode* parent = nullptr;
+    std::vector<std::unique_ptr<RadixNode>> children;
+
+    bool has_state() const { return !state.empty(); }
 };
 
 struct RadixCkptInfo {
@@ -72,10 +78,11 @@ public:
     RadixOptions opts;
     std::vector<int> kv_ids; // tokens currently resident in engine KV cache
     SavedConv last_conv;
-    std::vector<StateCheckpoint> checkpoints; // sorted ascending by ids.size()
     u64 ckpt_clock = 0;
     u64 turn_seq = 0;
     std::string last_mode = "cold-reset";
+
+    RadixCache();
 
     void init_disk(const std::string& resolved_dir, const Checkpoint* ck);
     bool spill_live_to_disk(Engine& eng, std::string* note_out = nullptr);
@@ -106,11 +113,14 @@ public:
 
     std::vector<RadixCkptInfo> snapshot() const;
 
+    size_t stateful_node_count() const;
+    size_t trie_node_count() const;
     size_t disk_entry_count() const { return disk_entries_.size(); }
     double disk_used_mb() const { return (double)disk_used_bytes_ / (1024.0 * 1024.0); }
     u64 disk_hits() const { return disk_hits_; }
 
 private:
+    std::unique_ptr<RadixNode> root_;
     std::string disk_dir_;
     const Checkpoint* ck_ = nullptr;
     u64 ck_identity_ = 0;
@@ -119,6 +129,15 @@ private:
     u64 disk_used_bytes_ = 0;
     u64 disk_clock_ = 0;
     u64 disk_hits_ = 0;
+
+    // Trie internal helpers
+    RadixNode* trie_insert_path(const std::vector<int>& ids);
+    RadixNode* trie_find_deepest_state(const std::vector<int>& ids, size_t max_depth) const;
+    void trie_collect_stateful(const RadixNode* n, std::vector<const RadixNode*>& out) const;
+    void trie_collect_stateful_mut(RadixNode* n, std::vector<RadixNode*>& out);
+    void trie_prune_empty(RadixNode* n);
+    static void trie_reconstruct_ids(const RadixNode* n, std::vector<int>& out);
+    static size_t trie_count_nodes(const RadixNode* n);
 
     u64 ensure_identity();
     std::string entry_path(u64 hash) const;

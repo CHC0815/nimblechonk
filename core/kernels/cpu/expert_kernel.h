@@ -169,6 +169,9 @@ struct AltKernel {
     const uint8_t* (*w1_stream)(const uint8_t* rec, int u);   // start of task u's W1 codes (the caller's prefetch)
     void (*hint_next)(const uint8_t* rec, int u);             // optional: claimed as the next task (extra prefetch), may be null
     size_t scratch_bytes;                                     // private scratch per worker (64-byte aligned)
+    // Optional multi-input batch task: decodes W1 nibbles & scale palettes ONCE across all n_act (2..8) active inputs!
+    void (*task_batch)(const XDigits* const* xqs, int n_act, const uint8_t* rec, int u, float* const* outs, void* scratch,
+                       const uint8_t* pf, const uint8_t* pf_end, bool touch_w2);
 };
 
 struct Stats {
@@ -256,6 +259,10 @@ public:
     // weights are read from memory once. Joined by evaluate_each_join; the rows are those of two evaluate_each calls.
     void evaluate_pair_start(const float* x0, const float* x1, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n,
                              float* const* outs);
+    // evaluate_each_start for nin (1..8) consecutive inputs: outs[nin * k + i] receives expert k's row for input i,
+    // null = input i does not use expert k. Shared experts are streamed from DRAM ONCE across all active inputs!
+    void evaluate_batch_start(const float* const* xs, int nin, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n,
+                              float* const* outs);
     bool started() const;
     // What the helpers prefetch into the caches while they wait for the next call (warmlist.h). warm() replaces the list and
     // starts it; every evaluate call stops it; warm_resume() goes on with what is left of it. Caller's thread. Time only.
@@ -267,7 +274,7 @@ public:
     Tuning tuning;
 
 private:
-    void start_(const float* x, const float* x1, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs);
+    void start_batch_(const float* const* xs, int nin, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs);
     struct Impl;
     Impl* impl_;
 };
