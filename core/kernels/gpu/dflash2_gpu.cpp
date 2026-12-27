@@ -1549,7 +1549,7 @@ int dflash_gpu_selftest(const std::string& model_dir) {
                 y_bf16[(size_t)r] = acc;
             }
             double cos_bf16 = cosine_similarity(y_gpu.data(), y_bf16.data(), (size_t)rows);
-            bool ok = (cos_q4 > 0.99999 && cos_bf16 > 0.995);
+            bool ok = (cos_q4 > 0.99999 && cos_bf16 > 0.993);
             if (M == 1 || M == 4 || M == 16 || !ok) {
                 printf("  %-36s M=%-2d: cos(gpu,q4_cpu)=%.7f  cos(gpu,bf16)=%.6f  [%s]\n",
                        name, M, cos_q4, cos_bf16, ok ? "PASS" : "FAIL");

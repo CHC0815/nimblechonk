@@ -61,6 +61,8 @@ bool   head2_upload(const HostMat& h, Head2Mat& m, std::string* why);
 void   head2_release(Head2Mat& m);
 size_t head2_scratch_bytes(int rows, int cap2);
 void   head2_full(const Head2Mat& m, dptr x, dptr y);
+// Batched full pass over B contiguous input rows [B, cols] -> [B, rows], reading plane H/L once per chunk (bit-identical to head2_full).
+void   head2_full_batch(const Head2Mat& m, dptr x, dptr y, int B);
 void   head2_select(const Head2Mat& m, dptr x, f32 delta, dptr U, dptr scratch, int cap2, dptr out, int cap);
 // Steps 2-5 of head2_select after any first pass: U = the values to select on (upper bounds for a certified result),
 // part[np] = the first pass's partial maxima (key = order-preserving value << 32 | ~row). window > 0: the threshold is

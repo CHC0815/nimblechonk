@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -80,6 +81,21 @@ bool send_all(int fd, const char* data, size_t len) {
 }
 
 bool send_str(int fd, const std::string& s) { return send_all(fd, s.data(), s.size()); }
+
+bool is_client_disconnected(int fd) {
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLERR | POLLHUP | POLLRDHUP;
+    int r = poll(&pfd, 1, 0);
+    if (r <= 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char peek = 0;
+        ssize_t n = recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true; // clean EOF from peer
+    }
+    return false;
+}
 
 void send_http_body(int fd, int status, const char* status_text,
                     const char* content_type, const std::string& body,
@@ -392,6 +408,12 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                    vram_reserve_hard_mb, vram_reserve_soft_mb);
     }
 
+    // Load DFlash2 BEFORE Engine sizes the expert slab so the slab automatically accounts for
+    // DFlash2's exact VRAM footprint while strictly preserving the 300 MiB hard / 512 MiB soft floors.
+    if (dflash) {
+        dflash->load(dflash_cfg, eo.verbose);
+    }
+
     eng.reset(new Engine(ck, eo));
     eng->load_pass_kernels(io.gemm_order);
     eo.vram_slots = eng->slab_slots();
@@ -526,7 +548,6 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     tiers->conversation_abort();
     eng->reset();
     if (dflash) {
-        dflash->load(dflash_cfg, eo.verbose);
         eng->set_ingest_tap_callback([this](const f32* taps, int n_tok) {
             if (dflash) dflash->on_prefill_taps(taps, n_tok);
         });
@@ -729,7 +750,9 @@ std::string Runtime::tier_summary(const Tiers::Stats& a, const Tiers::Stats& b, 
 
 RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, const std::string& cache_mode,
                                    const SamplerParams& sp, int max_new, bool save_ckpt,
-                                   Telemetry* tele, const std::function<bool(int)>& on_token) {
+                                   Telemetry* tele, const std::function<bool(int)>& on_token,
+                                   const std::function<void(int, int)>& on_prefill_progress,
+                                   const std::function<bool()>& is_cancelled) {
     RunResult res;
     res.n_prompt = (int)ids.size();
     res.n_cached = (int)common;
@@ -765,8 +788,24 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     const double mem_avail_gib = nc_platform_mem_available_gib();
     const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ram_reserve_hard_gib);
     if (n_pass >= ingest_min && allow_ingest) {
+        IngestOptions io_run = io;
+        if (on_prefill_progress) io_run.progress = on_prefill_progress;
+        io_run.cancel = [&]() -> bool {
+            if (stop_flag && stop_flag->load()) return true;
+            if (is_cancelled && is_cancelled()) return true;
+            return false;
+        };
         IngestStats is;
-        int got = eng->ingest(feed.data(), n_pass, io, &is);
+        int got = eng->ingest(feed.data(), n_pass, io_run, &is);
+        if (io_run.cancel()) {
+            // Engine resets pos()=0 when cancelled mid-ingest; keep Radix & DFlash2 in lockstep
+            radix.kv_ids.clear();
+            if (dflash) dflash->reset();
+            res.t_prefill = tp.sec();
+            res.t1 = res.t2 = tiers->stats();
+            res.finish_reason = "stop";
+            return res;
+        }
         if (got == n_pass) {
             first = (size_t)n_pass;
             radix.kv_ids.insert(radix.kv_ids.end(), feed.begin(), feed.begin() + n_pass);
@@ -790,6 +829,12 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
 
     std::vector<f32> df_tap_tmp;
     for (size_t i = first; i < feed.size(); ++i) {
+        if ((i & 3) == 0 && ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled()))) {
+            res.t_prefill = tp.sec();
+            res.t1 = res.t2 = tiers->stats();
+            res.finish_reason = "stop";
+            return res;
+        }
         if (i + 1 == feed.size()) step_logits(feed[i]);
         else {
             eng->step(feed[i], false);
@@ -938,20 +983,26 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
 
 RunResult Runtime::run_completion(const std::vector<int>& ids, const SamplerParams& sp, int max_new,
                                   bool reuse_kv, const std::function<bool(int)>& on_token,
-                                  Telemetry* tele) {
+                                  Telemetry* tele,
+                                  const std::function<void(int, int)>& on_prefill_progress,
+                                  const std::function<bool()>& is_cancelled) {
     radix.last_conv.eos = false;
     std::string mode;
     size_t common = radix.resolve_prefix_ids(*eng, dflash.get(), ids, reuse_kv, mode);
-    return run_with_prefix(ids, common, mode, sp, max_new, reuse_kv, tele, on_token);
+    return run_with_prefix(ids, common, mode, sp, max_new, reuse_kv, tele, on_token,
+                           on_prefill_progress, is_cancelled);
 }
 
 RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, const std::string& effort,
                                        const std::string& tools_json, const SamplerParams& sp, int max_new,
-                                       Telemetry* tele, const std::function<bool(int)>& on_token) {
+                                       Telemetry* tele, const std::function<bool(int)>& on_token,
+                                       const std::function<void(int, int)>& on_prefill_progress,
+                                       const std::function<bool()>& is_cancelled) {
     size_t common = 0;
     std::string mode;
     std::vector<int> ids = radix.resolve_chat(*eng, dflash.get(), tok, eos_id, msgs, effort, tools_json, common, mode);
-    return run_with_prefix(ids, common, mode, sp, max_new, true, tele, on_token);
+    return run_with_prefix(ids, common, mode, sp, max_new, true, tele, on_token,
+                           on_prefill_progress, is_cancelled);
 }
 
 // =================================================================================================
@@ -1023,6 +1074,8 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
         struct timeval rtv{30, 0};
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+        struct timeval stv{15, 0};
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
         HttpReq req;
         if (!read_http_req(cfd, req)) { close(cfd); return; }
 
@@ -1188,9 +1241,27 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
 
                 int max_tool_started = -1;
                 auto send_deltas = [&](const std::vector<OutputParser::Delta>& deltas) {
-                    if (!stream || !client_ok) return;
+                    if (!stream || !client_ok || deltas.empty()) return;
+                    // Intra-burst SSE coalescing: merge adjacent same-channel deltas (e.g. CONTENT/REASONING)
+                    // into one SSE event to cut framing & syscall overhead with zero added latency.
+                    std::vector<OutputParser::Delta> coalesced;
+                    coalesced.reserve(deltas.size());
                     for (const auto& d : deltas) {
                         if (d.text.empty()) continue;
+                        if (!coalesced.empty() &&
+                            coalesced.back().channel == d.channel &&
+                            coalesced.back().tool_index == d.tool_index &&
+                            (d.channel == OutputParser::CONTENT ||
+                             d.channel == OutputParser::REASONING ||
+                             d.channel == OutputParser::TOOL_ARGS)) {
+                            coalesced.back().text += d.text;
+                        } else {
+                            coalesced.push_back(d);
+                        }
+                    }
+                    std::string wire;
+                    wire.reserve(256 * coalesced.size());
+                    for (const auto& d : coalesced) {
                         std::string delta_json;
                         if (d.channel == OutputParser::REASONING) {
                             delta_json = "{\"reasoning_content\":\"" + json_escape(d.text) + "\"}";
@@ -1211,12 +1282,29 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                                          ",\"function\":{\"arguments\":\"" + json_escape(d.text) + "\"}}]}";
                         }
                         if (!delta_json.empty()) {
-                            std::string ev = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                                             std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
-                                             "\",\"choices\":[{\"index\":0,\"delta\":" + delta_json + ",\"finish_reason\":null}]}\n\n";
-                            if (!send_str(cfd, ev)) { client_ok = false; break; }
+                            wire += "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                                    std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
+                                    "\",\"choices\":[{\"index\":0,\"delta\":" + delta_json + ",\"finish_reason\":null}]}\n\n";
                         }
                     }
+                    if (!wire.empty() && !send_str(cfd, wire)) client_ok = false;
+                };
+
+                auto last_ping = std::chrono::steady_clock::now();
+                auto prefill_progress = [&](int done, int total) {
+                    if (!stream || !client_ok) return;
+                    auto now = std::chrono::steady_clock::now();
+                    if (std::chrono::duration<double>(now - last_ping).count() >= 0.5) {
+                        last_ping = now;
+                        char ka[64];
+                        snprintf(ka, sizeof(ka), ": prefilling %d/%d\n\n", done, total);
+                        if (!send_all(cfd, ka, strlen(ka))) client_ok = false;
+                    }
+                };
+                auto prefill_cancelled = [&]() -> bool {
+                    if (!client_ok) return true;
+                    if (is_client_disconnected(cfd)) { client_ok = false; return true; }
+                    return false;
                 };
 
                 std::string acc_content;
@@ -1235,7 +1323,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                         }
                     }
                     return cont;
-                });
+                }, prefill_progress, prefill_cancelled);
 
                 std::vector<OutputParser::Delta> tail;
                 parser.finish(&tail);
@@ -1411,6 +1499,23 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     }
                 };
 
+                auto last_ping = std::chrono::steady_clock::now();
+                auto prefill_progress = [&](int done, int total) {
+                    if (!stream || !client_ok) return;
+                    auto now = std::chrono::steady_clock::now();
+                    if (std::chrono::duration<double>(now - last_ping).count() >= 0.5) {
+                        last_ping = now;
+                        char ka[64];
+                        snprintf(ka, sizeof(ka), ": prefilling %d/%d\n\n", done, total);
+                        if (!send_all(cfd, ka, strlen(ka))) client_ok = false;
+                    }
+                };
+                auto prefill_cancelled = [&]() -> bool {
+                    if (!client_ok) return true;
+                    if (is_client_disconnected(cfd)) { client_ok = false; return true; }
+                    return false;
+                };
+
                 auto res = rt.run_completion(ids, sp, max_new, true, [&](int tid) -> bool {
                     if (tid == rt.eos_id || rt.tok.is_special(tid)) return tid != rt.eos_id;
                     raw_pending += rt.tok.token_bytes(tid);
@@ -1423,7 +1528,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                         }
                     }
                     return true;
-                }, &tele);
+                }, &tele, prefill_progress, prefill_cancelled);
                 emit_valid_utf8(true);
 
                 if (stream) {
@@ -1515,6 +1620,8 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         }
     });
 
+    auto last_active_ts = std::chrono::steady_clock::now();
+    bool idle_spilled = false;
     while (!stop_flag.load()) {
         EngJob* job = nullptr;
         {
@@ -1533,6 +1640,22 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 job->done = true;
             }
             job->cv.notify_one();
+            last_active_ts = std::chrono::steady_clock::now();
+            idle_spilled = false;
+        } else if (!idle_spilled && rt.radix.opts.disk_spillover) {
+            // Lean idle shedding: after 300s idle, spill live session to NVMe & trim extra RAM checkpoints
+            double idle_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_active_ts).count();
+            if (idle_s >= 300.0) {
+                idle_spilled = true;
+                std::string note;
+                bool spilled = rt.radix.spill_live_to_disk(*rt.eng, &note);
+                size_t evicted = rt.radix.evict_ram_checkpoints(1, true);
+                if (spilled || evicted > 0) {
+                    server_log("idle shedding (%.0fs idle): %s, evicted %zu host RAM checkpoints",
+                               idle_s, spilled ? note.c_str() : "no live spill needed", evicted);
+                    rt.update_telemetry(tele);
+                }
+            }
         }
     }
 

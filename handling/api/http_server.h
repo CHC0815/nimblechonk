@@ -84,15 +84,21 @@ struct Runtime {
 
     RunResult run_with_prefix(const std::vector<int>& ids, size_t common, const std::string& cache_mode,
                               const SamplerParams& sp, int max_new, bool save_ckpt,
-                              Telemetry* tele, const std::function<bool(int)>& on_token);
+                              Telemetry* tele, const std::function<bool(int)>& on_token,
+                              const std::function<void(int, int)>& on_prefill_progress = {},
+                              const std::function<bool()>& is_cancelled = {});
 
     RunResult run_completion(const std::vector<int>& ids, const SamplerParams& sp, int max_new,
                              bool reuse_kv, const std::function<bool(int)>& on_token,
-                             Telemetry* tele = nullptr);
+                             Telemetry* tele = nullptr,
+                             const std::function<void(int, int)>& on_prefill_progress = {},
+                             const std::function<bool()>& is_cancelled = {});
 
     RunResult run_chat_completion(const std::vector<ChatMessage>& msgs, const std::string& effort,
                                   const std::string& tools_json, const SamplerParams& sp, int max_new,
-                                  Telemetry* tele, const std::function<bool(int)>& on_token);
+                                  Telemetry* tele, const std::function<bool(int)>& on_token,
+                                  const std::function<void(int, int)>& on_prefill_progress = {},
+                                  const std::function<bool()>& is_cancelled = {});
 };
 
 // Runs the POSIX OpenAI-compatible HTTP server until stop_flag is set.

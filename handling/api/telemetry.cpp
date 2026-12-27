@@ -135,7 +135,7 @@ std::string Telemetry::to_metrics_json() {
 
     std::string s;
     s.reserve(16384);
-    char buf[512];
+    char buf[4096];
 
     s += "{";
     snprintf(buf, sizeof(buf),
@@ -218,8 +218,7 @@ std::string Telemetry::to_metrics_json() {
              "\"ram_arena_gb\":%.2f,\"vram_dense_gb\":%.2f,\"vram_slab_gb\":%.2f,"
              "\"kv_gb\":%.3f,\"vram_free_gb\":%.2f,\"vram_total_gb\":%.2f,"
              "\"cpu_threads\":%d,\"cpu_kernel\":\"%s\","
-             "\"expfile_active\":%s,\"expfile2_active\":%s,"
-             "\"expfile_status\":\"%s\",\"expfile2_status\":\"%s\"},",
+             "\"expfile_active\":%s,\"expfile2_active\":%s,",
              n_managed, vram_slots, ram_slots, ssd_slots,
              (unsigned long long)vram_hits, (unsigned long long)ram_hits,
              (unsigned long long)misses, (unsigned long long)promotions,
@@ -227,9 +226,10 @@ std::string Telemetry::to_metrics_json() {
              (unsigned long long)pf_used_ready, (unsigned long long)pf_used_inflight,
              ram_arena_gb, vram_dense_gb, vram_slab_gb, kv_gb, vram_free_gb, vram_total_gb,
              cpu_threads, json_escape(cpu_kernel).c_str(),
-             expfile_active ? "true" : "false", expfile2_active ? "true" : "false",
-             json_escape(expfile_status).c_str(), json_escape(expfile2_status).c_str());
+             expfile_active ? "true" : "false", expfile2_active ? "true" : "false");
     s += buf;
+    s += "\"expfile_status\":\"" + json_escape(expfile_status) + "\",\"expfile2_status\":\"" +
+         json_escape(expfile2_status) + "\"},";
 
     snprintf(buf, sizeof(buf),
              "\"strata\":{\"layers\":%d,\"cols\":%d,\"per_cell\":%d,\"per_layer\":%d,\"vram\":[",

@@ -97,6 +97,7 @@ CX_INLINE __m512i bcast4(const int8_t* p) { int v; memcpy(&v, p, 4); return _mm5
 template <int MODE, bool FULL>
 CX_INLINE __m512 w1_group(const u8* gp, int r, size_t ts_full, const Unit& U, const XDigits& xq) {
     const __m512i T1 = _mm512_load_si512(TBL1.v);
+    const __m512i M0F = _mm512_set1_epi8(0x0F);
     const size_t ls = FULL ? 64 : (size_t)4 * r, ts = FULL ? ts_full : (size_t)16 * r;
     const __mmask64 lm = FULL ? ~0ull : ((1ull << (4 * r)) - 1);
     __m512 z = _mm512_setzero_ps();
@@ -108,8 +109,8 @@ CX_INLINE __m512 w1_group(const u8* gp, int r, size_t ts_full, const Unit& U, co
             // short group: a plain 64-byte load (the record always continues past the W1 codes: W2 codes, scales,
             // padding) whose bytes beyond the 4r of the line are zeroed
             const __m512i v = FULL ? _mm512_loadu_si512(t + 64 * q) : _mm512_maskz_mov_epi8(lm, _mm512_loadu_si512(t + ls * q));
-            const __m512i wl = _mm512_permutexvar_epi8(v, T1);
-            const __m512i wh = _mm512_permutexvar_epi8(_mm512_srli_epi16(v, 4), T1);
+            const __m512i wl = _mm512_shuffle_epi8(T1, _mm512_and_si512(v, M0F));
+            const __m512i wh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(v, 4), M0F));
             const int o = 32 * b + 8 * q;
             l0 = _mm512_dpbusd_epi32(l0, wl, bcast4(xq.d[0] + o)); h0 = _mm512_dpbusd_epi32(h0, wh, bcast4(xq.d[0] + o + 4));
             l1 = _mm512_dpbusd_epi32(l1, wl, bcast4(xq.d[1] + o)); h1 = _mm512_dpbusd_epi32(h1, wh, bcast4(xq.d[1] + o + 4));
@@ -126,6 +127,7 @@ CX_INLINE __m512 w1_group(const u8* gp, int r, size_t ts_full, const Unit& U, co
 template <int M0, int M1>
 CX_INLINE void w1_pair(const u8* gp, const Unit& U0, const Unit& U1, const XDigits& xq, __m512& z0, __m512& z1) {
     const __m512i T1 = _mm512_load_si512(TBL1.v);
+    const __m512i M0F = _mm512_set1_epi8(0x0F);
     __m512 a0 = _mm512_setzero_ps(), a1 = a0;
     for (int b = 0; b < NB1; b++) {
         const u8* t0 = gp + 512 * (size_t)b;
@@ -135,8 +137,10 @@ CX_INLINE void w1_pair(const u8* gp, const Unit& U0, const Unit& U1, const XDigi
         __m512i m0 = c0, m1 = c1, m2 = c2, k0 = h0, k1 = h0, k2 = h0;
         for (int q = 0; q < 4; q++) {
             const __m512i v = _mm512_loadu_si512(t0 + 64 * q), u = _mm512_loadu_si512(t1 + 64 * q);
-            const __m512i wl = _mm512_permutexvar_epi8(v, T1), wh = _mm512_permutexvar_epi8(_mm512_srli_epi16(v, 4), T1);
-            const __m512i ul = _mm512_permutexvar_epi8(u, T1), uh = _mm512_permutexvar_epi8(_mm512_srli_epi16(u, 4), T1);
+            const __m512i wl = _mm512_shuffle_epi8(T1, _mm512_and_si512(v, M0F));
+            const __m512i wh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(v, 4), M0F));
+            const __m512i ul = _mm512_shuffle_epi8(T1, _mm512_and_si512(u, M0F));
+            const __m512i uh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(u, 4), M0F));
             const int o = 32 * b + 8 * q;
             const __m512i x0 = bcast4(xq.d[0] + o), y0 = bcast4(xq.d[0] + o + 4), x1 = bcast4(xq.d[1] + o), y1 = bcast4(xq.d[1] + o + 4);
             const __m512i x2 = bcast4(xq.d[2] + o), y2 = bcast4(xq.d[2] + o + 4);

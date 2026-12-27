@@ -62,6 +62,7 @@ EK_INLINE __m512i bcast4(const int8_t* p) { int v; std::memcpy(&v, p, 4); return
 
 EK_INLINE __m512 w1_group_i24(const uint8_t* gp, const XDigits& xq) {
     const __m512i T1 = _mm512_load_si512(TBL1.v);
+    const __m512i M0F = _mm512_set1_epi8(0x0F);
     __m512 z = _mm512_setzero_ps();
     for (int b = 0; b < NB1; b++) {
         const uint8_t* t = gp + w1_tile_off(b);
@@ -69,8 +70,9 @@ EK_INLINE __m512 w1_group_i24(const uint8_t* gp, const XDigits& xq) {
         __m512i h0 = _mm512_setzero_si512(), h1 = h0, h2 = h0;
         for (int q = 0; q < 4; q++) {
             const __m512i v = _mm512_loadu_si512(t + 64 * q);
-            const __m512i wl = _mm512_permutexvar_epi8(v, T1);                          // u8 = 12 + 2w, inputs 8q+0..3
-            const __m512i wh = _mm512_permutexvar_epi8(_mm512_srli_epi16(v, 4), T1);    //               inputs 8q+4..7
+            // Zen 5: masked vpshufb (2/cyc, 1-cyc lat) replaces vpermb (1/cyc, 6-cyc lat), bit-identical
+            const __m512i wl = _mm512_shuffle_epi8(T1, _mm512_and_si512(v, M0F));
+            const __m512i wh = _mm512_shuffle_epi8(T1, _mm512_and_si512(_mm512_srli_epi16(v, 4), M0F));
             const int o = 32 * b + 8 * q;
             l0 = _mm512_dpbusd_epi32(l0, wl, bcast4(xq.d[0] + o)); h0 = _mm512_dpbusd_epi32(h0, wh, bcast4(xq.d[0] + o + 4));
             l1 = _mm512_dpbusd_epi32(l1, wl, bcast4(xq.d[1] + o)); h1 = _mm512_dpbusd_epi32(h1, wh, bcast4(xq.d[1] + o + 4));

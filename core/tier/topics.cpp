@@ -96,24 +96,42 @@ LibraryPtr load(const std::string& path, int n_ord, int n_exp, u64 ident, std::s
 // ------------------------------------------------------------------------------------------------ model
 static f32 rate(int b) { const f32 x = (f32)b * (1.0f / 255.0f); return x * x; }
 
-Model::Model(LibraryPtr l) : l_(std::move(l)), lp_((size_t)l_->rows * 256) {
+Model::Model(LibraryPtr l) : l_(std::move(l)), lp_((size_t)l_->rows * 256), idf_(l_->n(), 1.0f) {
     const size_t n = l_->n();
     for (int b = 0; b < 256; b++) seen_[b] = 1.0f - std::exp(-500.0f * rate(b));
+    std::vector<int> df(n, 0);
     for (int r = 0; r < l_->rows; r++) {
         const u8* q = l_->q.data() + (size_t)r * n;
         double mean = 0;
-        for (size_t g = 0; g < n; g++) mean += rate(q[g]);
+        for (size_t g = 0; g < n; g++) {
+            mean += rate(q[g]);
+            if (q[g] >= 24) df[g]++; // active in this cluster (rate >= ~0.88%)
+        }
         mean /= (double)n;
         for (int b = 0; b < 256; b++) lp_[(size_t)r * 256 + (size_t)b] = (f32)std::log(0.9 * rate(b) + 0.1 * mean + 1e-4);
     }
+    // Smooth inverse cluster-frequency weighting: domain-specific experts carry stronger topic signal
+    // than ubiquitous syntax/punctuation experts, clamped to [0.5, 2.0] for numerical stability.
+    const double denom_base = (double)l_->rows + 1.0;
+    for (size_t g = 0; g < n; g++) {
+        double raw = std::log(denom_base / ((double)df[g] + 1.0)) + 0.5;
+        idf_[g] = (f32)std::clamp(raw, 0.5, 2.0);
+    }
 }
 
-std::vector<double> Model::weights(const std::vector<u32>& counts) const {
+std::vector<double> Model::weights_weighted(const std::vector<f32>& counts) const {
     const size_t n = l_->n();
     if (counts.size() != n) die("topics: %zu counts for %zu experts", counts.size(), n);
-    std::vector<std::pair<u32, u32>> used;               // (expert, uses)
+    std::vector<std::pair<u32, f32>> used;               // (expert, weighted_uses)
+    used.reserve(2048);
     double sum = 0;
-    for (size_t g = 0; g < n; g++) if (counts[g]) { used.push_back({(u32)g, counts[g]}); sum += counts[g]; }
+    for (size_t g = 0; g < n; g++) {
+        if (counts[g] > 1e-6f) {
+            const f32 wu = counts[g] * idf_[g];
+            used.push_back({(u32)g, wu});
+            sum += (double)wu;
+        }
+    }
     std::vector<double> w((size_t)l_->rows, 0.0);
     for (int r = 0; r < l_->rows && sum > 0; r++) {
         const u8* q = l_->q.data() + (size_t)r * n;
@@ -123,10 +141,17 @@ std::vector<double> Model::weights(const std::vector<u32>& counts) const {
         w[(size_t)r] = s / sum;
     }
     const double top = *std::max_element(w.begin(), w.end());
+    // Slightly sharper temperature (0.16 vs 0.20) once IDF reduces noise, giving tighter cluster focus
     double z = 0;
-    for (double& x : w) z += x = std::exp((x - top) / 0.2);
+    for (double& x : w) z += x = std::exp((x - top) / 0.16);
     for (double& x : w) x /= z;
     return w;
+}
+
+std::vector<double> Model::weights(const std::vector<u32>& counts) const {
+    std::vector<f32> fc(counts.size());
+    for (size_t i = 0; i < counts.size(); i++) fc[i] = (f32)counts[i];
+    return weights_weighted(fc);
 }
 
 std::vector<f32> Model::predict(const std::vector<double>& w) const {
@@ -173,24 +198,66 @@ bool Worker::take(std::vector<f32>& prior) {
     ready_ = false;
     return true;
 }
-void Worker::cancel() { std::lock_guard<std::mutex> g(mu_); job_ = ready_ = false; gen_++; }
+void Worker::cancel() {
+    std::lock_guard<std::mutex> g(mu_);
+    job_ = ready_ = false;
+    prev_counts_.clear();
+    ema_counts_.clear();
+    gen_++;
+}
 void Worker::run() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);       // the engine's threads come first
     std::vector<u32> c;
     std::vector<f32> history;
+    std::vector<u32> prev_local;
+    std::vector<f32> ema_local;
+    u64 last_cancel_gen = 0;
     std::unique_lock<std::mutex> g(mu_);
     for (;;) {
         cv_.wait(g, [&] { return quit_ || job_; });
         if (quit_) return;
         job_ = false;
         const u64 id = gen_;
+        const bool reset_ema = prev_counts_.empty() || id != last_cancel_gen + 1;
         c.swap(counts_);
         history.swap(history_);
+        prev_counts_ = c;
         g.unlock();
-        std::vector<f32> p = m_.predict(m_.weights(c));
-        for (size_t i = 0; i < p.size(); i++) p[i] = history[i] + LIBRARY_WEIGHT * p[i];
+
+        const size_t n = c.size();
+        if (reset_ema || prev_local.size() != n || ema_local.size() != n) {
+            prev_local.assign(n, 0);
+            ema_local.assign(n, 0.0f);
+        }
+        // Exponential-forgetting recent activation focus + session context blend (70% recent EMA / 30% cumulative)
+        constexpr f32 kDecay = 0.65f;
+        std::vector<f32> blended(n);
+        bool reset_detected = false;
+        for (size_t i = 0; i < n; i++) {
+            if (c[i] < prev_local[i]) { reset_detected = true; break; }
+        }
+        if (reset_detected) {
+            std::fill(prev_local.begin(), prev_local.end(), 0);
+            std::fill(ema_local.begin(), ema_local.end(), 0.0f);
+        }
+        for (size_t i = 0; i < n; i++) {
+            const f32 delta = (f32)(c[i] - prev_local[i]);
+            prev_local[i] = c[i];
+            ema_local[i] = kDecay * ema_local[i] + delta;
+            blended[i] = 0.70f * ema_local[i] + 0.30f * (f32)c[i];
+        }
+
+        std::vector<double> w = m_.weights_weighted(blended);
+        std::vector<f32> p = m_.predict(w);
+        // Online co-activation boost: gently prioritize experts actively firing in the current EMA window
+        // so hot cluster peers stay pinned in RAM across turn transitions.
+        for (size_t i = 0; i < n; i++) {
+            const f32 recent_boost = (ema_local[i] > 0.0f) ? (0.35f * std::min(1.0f, ema_local[i] * 0.25f)) : 0.0f;
+            p[i] = history[i] + LIBRARY_WEIGHT * (p[i] + recent_boost);
+        }
         p = prior_of(p);
         g.lock();
+        last_cancel_gen = id;
         if (id == gen_) { out_.swap(p); ready_ = true; }
     }
 }

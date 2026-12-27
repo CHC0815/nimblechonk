@@ -140,6 +140,165 @@ extern "C" __global__ void h2f(const unsigned char* __restrict__ HP, const unsig
     }
 }
 
+// batched full pass (BM=2,3): explicit scalar accumulators (zero local-memory spill) + smem x cache;
+// reads plane H + plane L ONCE for BM rows, bit-identical FMA order to h2f.
+extern "C" __global__ void h2f_b2(const unsigned char* __restrict__ HP, const unsigned char* __restrict__ LP,
+                                  const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                  const float* __restrict__ x, float* __restrict__ y,
+                                  int rows, int nb, int hb, int lb, int R) {
+    extern __shared__ float smem[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const size_t cols = (size_t)nb * 32;
+    const bool active = tid < nb;
+    float* sx0 = smem;
+    float* sx1 = sx0 + cols;
+    float* red = sx1 + cols; // [R][2][nw]
+    if (active) {
+        const float4* x0p = (const float4*)(x + 32 * (size_t)tid);
+        const float4* x1p = (const float4*)(x + cols + 32 * (size_t)tid);
+        float4* d0p = (float4*)(sx0 + 32 * (size_t)tid);
+        float4* d1p = (float4*)(sx1 + 32 * (size_t)tid);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { d0p[i] = x0p[i]; d1p[i] = x1p[i]; }
+    }
+    const int r0 = blockIdx.x * R;
+    const int rn = min(R, rows - r0);
+    u32 e0 = 0, e1 = 0;
+    if (XP && tid < rn) { e0 = XP[r0 + tid]; e1 = XP[r0 + tid + 1]; }
+    const float4* l0 = (const float4*)(sx0 + 32 * (size_t)tid);
+    const float4* l1 = (const float4*)(sx1 + 32 * (size_t)tid);
+    for (int rl = 0; rl < rn; ++rl) {
+        float v0 = 0.f, v1 = 0.f;
+        if (active) {
+            const size_t row = (size_t)(r0 + rl);
+            const unsigned char* h = HP + row * (size_t)hb;
+            const uint4 a = *(const uint4*)(h + 32 * (size_t)tid), b4 = *(const uint4*)(h + 32 * (size_t)tid + 16);
+            const uint4 n = *(const uint4*)(LP + row * (size_t)lb + 16 * (size_t)tid);
+            const u32 Eb = (u32)h[cols + tid] << 23;
+            const u32 hw[8] = {a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w};
+            const u32 nv[4] = {n.x, n.y, n.z, n.w};
+            float p00 = 0.f, p10 = 0.f, p20 = 0.f, p30 = 0.f;
+            float p01 = 0.f, p11 = 0.f, p21 = 0.f, p31 = 0.f;
+#pragma unroll
+            for (int c = 0; c < 32; c += 4) {
+                const float f0 = h2_w(hw[c >> 2], nv[c >> 3], 0, c & 7, Eb);
+                const float f1 = h2_w(hw[c >> 2], nv[c >> 3], 1, (c + 1) & 7, Eb);
+                const float f2 = h2_w(hw[c >> 2], nv[c >> 3], 2, (c + 2) & 7, Eb);
+                const float f3 = h2_w(hw[c >> 2], nv[c >> 3], 3, (c + 3) & 7, Eb);
+                const float4 q0 = l0[c >> 2];
+                p00 = fmaf(f0, q0.x, p00); p10 = fmaf(f1, q0.y, p10); p20 = fmaf(f2, q0.z, p20); p30 = fmaf(f3, q0.w, p30);
+                const float4 q1 = l1[c >> 2];
+                p01 = fmaf(f0, q1.x, p01); p11 = fmaf(f1, q1.y, p11); p21 = fmaf(f2, q1.z, p21); p31 = fmaf(f3, q1.w, p31);
+            }
+            v0 = (p00 + p10) + (p20 + p30);
+            v1 = (p01 + p11) + (p21 + p31);
+        }
+        WS(v0); if (lane == 0) red[(rl * 2 + 0) * nw + warp] = v0;
+        WS(v1); if (lane == 0) red[(rl * 2 + 1) * nw + warp] = v1;
+    }
+    __syncthreads();
+    if (tid < rn) {
+        const size_t row_out = (size_t)(r0 + tid);
+        float t0 = 0.f, t1 = 0.f;
+        for (int k = 0; k < nw; ++k) { t0 += red[(tid * 2 + 0) * nw + k]; t1 += red[(tid * 2 + 1) * nw + k]; }
+        for (u32 e = e0; e < e1; ++e) {
+            const u32 en = XE[e];
+            const float w = __uint_as_float(en << 16);
+            const u32 col = en >> 16;
+            t0 = fmaf(w, x[col], t0);
+            t1 = fmaf(w, x[cols + col], t1);
+        }
+        y[row_out] = t0;
+        y[(size_t)rows + row_out] = t1;
+    }
+}
+
+extern "C" __global__ void h2f_b3(const unsigned char* __restrict__ HP, const unsigned char* __restrict__ LP,
+                                  const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                  const float* __restrict__ x, float* __restrict__ y,
+                                  int rows, int nb, int hb, int lb, int R) {
+    extern __shared__ float smem[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const size_t cols = (size_t)nb * 32;
+    const bool active = tid < nb;
+    float* sx0 = smem;
+    float* sx1 = sx0 + cols;
+    float* sx2 = sx1 + cols;
+    float* red = sx2 + cols; // [R][3][nw]
+    if (active) {
+        const float4* x0p = (const float4*)(x + 32 * (size_t)tid);
+        const float4* x1p = (const float4*)(x + cols + 32 * (size_t)tid);
+        const float4* x2p = (const float4*)(x + 2 * cols + 32 * (size_t)tid);
+        float4* d0p = (float4*)(sx0 + 32 * (size_t)tid);
+        float4* d1p = (float4*)(sx1 + 32 * (size_t)tid);
+        float4* d2p = (float4*)(sx2 + 32 * (size_t)tid);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { d0p[i] = x0p[i]; d1p[i] = x1p[i]; d2p[i] = x2p[i]; }
+    }
+    const int r0 = blockIdx.x * R;
+    const int rn = min(R, rows - r0);
+    u32 e0 = 0, e1 = 0;
+    if (XP && tid < rn) { e0 = XP[r0 + tid]; e1 = XP[r0 + tid + 1]; }
+    const float4* l0 = (const float4*)(sx0 + 32 * (size_t)tid);
+    const float4* l1 = (const float4*)(sx1 + 32 * (size_t)tid);
+    const float4* l2 = (const float4*)(sx2 + 32 * (size_t)tid);
+    for (int rl = 0; rl < rn; ++rl) {
+        float v0 = 0.f, v1 = 0.f, v2 = 0.f;
+        if (active) {
+            const size_t row = (size_t)(r0 + rl);
+            const unsigned char* h = HP + row * (size_t)hb;
+            const uint4 a = *(const uint4*)(h + 32 * (size_t)tid), b4 = *(const uint4*)(h + 32 * (size_t)tid + 16);
+            const uint4 n = *(const uint4*)(LP + row * (size_t)lb + 16 * (size_t)tid);
+            const u32 Eb = (u32)h[cols + tid] << 23;
+            const u32 hw[8] = {a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w};
+            const u32 nv[4] = {n.x, n.y, n.z, n.w};
+            float p00 = 0.f, p10 = 0.f, p20 = 0.f, p30 = 0.f;
+            float p01 = 0.f, p11 = 0.f, p21 = 0.f, p31 = 0.f;
+            float p02 = 0.f, p12 = 0.f, p22 = 0.f, p32 = 0.f;
+#pragma unroll
+            for (int c = 0; c < 32; c += 4) {
+                const float f0 = h2_w(hw[c >> 2], nv[c >> 3], 0, c & 7, Eb);
+                const float f1 = h2_w(hw[c >> 2], nv[c >> 3], 1, (c + 1) & 7, Eb);
+                const float f2 = h2_w(hw[c >> 2], nv[c >> 3], 2, (c + 2) & 7, Eb);
+                const float f3 = h2_w(hw[c >> 2], nv[c >> 3], 3, (c + 3) & 7, Eb);
+                const float4 q0 = l0[c >> 2];
+                p00 = fmaf(f0, q0.x, p00); p10 = fmaf(f1, q0.y, p10); p20 = fmaf(f2, q0.z, p20); p30 = fmaf(f3, q0.w, p30);
+                const float4 q1 = l1[c >> 2];
+                p01 = fmaf(f0, q1.x, p01); p11 = fmaf(f1, q1.y, p11); p21 = fmaf(f2, q1.z, p21); p31 = fmaf(f3, q1.w, p31);
+                const float4 q2 = l2[c >> 2];
+                p02 = fmaf(f0, q2.x, p02); p12 = fmaf(f1, q2.y, p12); p22 = fmaf(f2, q2.z, p22); p32 = fmaf(f3, q2.w, p32);
+            }
+            v0 = (p00 + p10) + (p20 + p30);
+            v1 = (p01 + p11) + (p21 + p31);
+            v2 = (p02 + p12) + (p22 + p32);
+        }
+        WS(v0); if (lane == 0) red[(rl * 3 + 0) * nw + warp] = v0;
+        WS(v1); if (lane == 0) red[(rl * 3 + 1) * nw + warp] = v1;
+        WS(v2); if (lane == 0) red[(rl * 3 + 2) * nw + warp] = v2;
+    }
+    __syncthreads();
+    if (tid < rn) {
+        const size_t row_out = (size_t)(r0 + tid);
+        float t0 = 0.f, t1 = 0.f, t2 = 0.f;
+        for (int k = 0; k < nw; ++k) {
+            t0 += red[(tid * 3 + 0) * nw + k];
+            t1 += red[(tid * 3 + 1) * nw + k];
+            t2 += red[(tid * 3 + 2) * nw + k];
+        }
+        for (u32 e = e0; e < e1; ++e) {
+            const u32 en = XE[e];
+            const float w = __uint_as_float(en << 16);
+            const u32 col = en >> 16;
+            t0 = fmaf(w, x[col], t0);
+            t1 = fmaf(w, x[cols + col], t1);
+            t2 = fmaf(w, x[2 * cols + col], t2);
+        }
+        y[row_out] = t0;
+        y[(size_t)rows + row_out] = t1;
+        y[2 * (size_t)rows + row_out] = t2;
+    }
+}
+
 // coarse pass over plane H: U[r] (upper bound of the exact logit), part[block] = max key (U, lowest row);
 // ab != 0 (tests): a[r] at ab[r], B[r] at ab[rows + r]
 extern "C" __global__ void h2c(const unsigned char* __restrict__ HP, const u32* __restrict__ XP, const u32* __restrict__ XE,
@@ -327,11 +486,13 @@ extern "C" __global__ void h2k(const Scal* __restrict__ sc, const u32* __restric
 }
 )KS";
 
-Fn g_h2f, g_h2c, g_h2r, g_h2t, g_h2s, g_h2g, g_h2k, g_h2w;
+Fn g_h2f, g_h2f_b2, g_h2f_b3, g_h2c, g_h2r, g_h2t, g_h2s, g_h2g, g_h2k, g_h2w;
 void h2_init() {
     if (g_h2f) return;
     Module* m = compile("head2", H2_SRC);
     g_h2f = function(m, "h2f");
+    g_h2f_b2 = function(m, "h2f_b2");
+    g_h2f_b3 = function(m, "h2f_b3");
     g_h2c = function(m, "h2c");
     g_h2r = function(m, "h2r");
     g_h2t = function(m, "h2t");
@@ -484,6 +645,40 @@ void head2_full(const Head2Mat& m, dptr x, dptr y) {
     int rows = m.rows, nb = m.cols / 32, hb = (int)m.hb, lb = (int)m.lb;
     void* args[] = {&H, &L, &XP, &XE, &x, &y, &rows, &nb, &hb, &lb, &R};
     launch(g_h2f, (u32)((rows + R - 1) / R), 1, 1, T, 1, 1, 4u * (u32)R * (T / 32), args);
+}
+
+void head2_full_batch(const Head2Mat& m, dptr x, dptr y, int B) {
+    if (B <= 0) return;
+    if (B == 1) { head2_full(m, x, y); return; }
+    check_x(m, x, "head2_full_batch");
+    if (!y) die("head2_full_batch: null output");
+    h2_init();
+    const u32 T = (u32)threads_for(m.cols);
+    const u32 nw = T / 32;
+    dptr H = m.H, L = m.L, XP = m.n_exc ? m.tab : 0, XE = m.ent;
+    int rows = m.rows, nb = m.cols / 32, hb = (int)m.hb, lb = (int)m.lb;
+    int done = 0;
+    while (done < B) {
+        const int rem = B - done;
+        int bm = 1;
+        Fn fn = g_h2f;
+        const size_t smem3 = (size_t)(3 * m.cols + 8 * 3 * (int)nw) * sizeof(f32);
+        const size_t smem2 = (size_t)(2 * m.cols + 8 * 2 * (int)nw) * sizeof(f32);
+        if (rem >= 3 && smem3 <= 48000) { bm = 3; fn = g_h2f_b3; }
+        else if (rem >= 2 && smem2 <= 48000) { bm = 2; fn = g_h2f_b2; }
+        if (bm == 1) {
+            head2_full(m, x + (dptr)((size_t)done * (size_t)m.cols * sizeof(f32)),
+                       y + (dptr)((size_t)done * (size_t)m.rows * sizeof(f32)));
+        } else {
+            int R = std::min(8, (int)T);
+            dptr xb = x + (dptr)((size_t)done * (size_t)m.cols * sizeof(f32));
+            dptr yb = y + (dptr)((size_t)done * (size_t)m.rows * sizeof(f32));
+            const u32 smem_bytes = (u32)((bm * m.cols + R * bm * (int)nw) * (int)sizeof(f32));
+            void* args[] = {&H, &L, &XP, &XE, &xb, &yb, &rows, &nb, &hb, &lb, &R};
+            launch(fn, (u32)((rows + R - 1) / R), 1, 1, T, 1, 1, smem_bytes, args);
+        }
+        done += bm;
+    }
 }
 
 static void coarse(const Head2Mat& m, dptr x, dptr U, dptr part, dptr ab) {

@@ -1455,10 +1455,7 @@ void Engine::dflash_project_topk(gpu::dptr hidden_d, int n_pos, int topk, std::v
         m.df_logits_d = gpu::alloc_n<f32>((size_t)m.df_logits_cap * (size_t)V);
     }
     if (h2_on_) {
-        for (int p = 0; p < n_pos; p++) {
-            gpu::head2_full(m.h2, hidden_d + (dptr)((size_t)p * (size_t)H * sizeof(f32)),
-                            m.df_logits_d + (dptr)((size_t)p * (size_t)V * sizeof(f32)));
-        }
+        gpu::head2_full_batch(m.h2, hidden_d, m.df_logits_d, n_pos);
     } else if (m.out.w) {
         if (n_pos <= 4) gpu::mv(m.out, hidden_d, m.df_logits_d, n_pos);
         else gpu::gemm(m.out, hidden_d, m.df_logits_d, n_pos);

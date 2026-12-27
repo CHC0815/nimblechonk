@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
-# install.sh — Native Linux onboarding script for NimbleChonk.
+# install.sh — Single-command native Linux onboarding for NimbleChonk.
+# Usage: ./install.sh [--setup-pi] [--tune] [--fastfiles] [--jobs N]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SETUP_PI=0
-for arg in "$@"; do
-  case "$arg" in
-    --setup-pi) SETUP_PI=1 ;;
+RUN_TUNE=0
+BUILD_FASTFILES=0
+BUILD_JOBS=6
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --setup-pi)  SETUP_PI=1; shift ;;
+    --tune)      RUN_TUNE=1; shift ;;
+    --fastfiles) BUILD_FASTFILES=1; shift ;;
+    --jobs|-j)   BUILD_JOBS="${2:-6}"; shift 2 ;;
     -h|--help)
-      echo "Usage: ./install.sh [--setup-pi]"
-      echo "  Builds nimblechonk + tools, symlinks ~/.local/bin/nimblechonk,"
+      echo "Usage: ./install.sh [--setup-pi] [--tune] [--fastfiles] [--jobs N]"
+      echo "  Builds nimblechonk + tools (-j6 safe default), links ~/.local/bin/nimblechonk,"
       echo "  and initializes ~/.config/nimblechonk/config.yaml if absent."
+      echo "  --setup-pi   Configure Pi coding agent (~/.pi/agent/models.json) for http://127.0.0.1:4001/v1"
+      echo "  --tune       Apply safe Linux low-latency limits, performance governor, and IRQ steering (sudo)"
+      echo "  --fastfiles  Build compact AVX-512 experts2.ncx arena into data/ (requires ~95 GB temp space)"
       exit 0
       ;;
-    *) echo "Unknown flag: $arg" >&2; exit 1 ;;
+    *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
 
@@ -29,7 +40,7 @@ done
 if pkg-config --exists liburing 2>/dev/null || [[ -f /usr/include/liburing.h ]]; then
   echo "  [ok] liburing detected"
 else
-  echo "ERROR: liburing headers not found (install liburing-dev / liburing)." >&2
+  echo "ERROR: liburing headers not found (install liburing / liburing-dev)." >&2
   exit 1
 fi
 
@@ -45,9 +56,9 @@ else
   echo "  [warn] libcuda.so.1 not found in standard paths (CPU-only tests still work)."
 fi
 
-echo "==> Configuring & building NimbleChonk (CMake + Ninja)..."
+echo "==> Configuring & building NimbleChonk (CMake + Ninja, -j${BUILD_JOBS})..."
 cmake -S "$ROOT" -B "$ROOT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build "$ROOT/build" -j"$(nproc)"
+cmake --build "$ROOT/build" -j"${BUILD_JOBS}"
 
 echo "==> Installing symlink ~/.local/bin/nimblechonk..."
 mkdir -p "$HOME/.local/bin"
@@ -61,6 +72,20 @@ if [[ ! -f "$CFG_FILE" ]]; then
   cp "$ROOT/config/nimblechonk.example.yaml" "$CFG_FILE"
 else
   echo "  [ok] Keeping existing $CFG_FILE"
+fi
+
+if [[ "$RUN_TUNE" -eq 1 ]]; then
+  echo "==> Running scripts/tune-linux.sh (sudo)..."
+  sudo "$ROOT/scripts/tune-linux.sh"
+fi
+
+if [[ "$BUILD_FASTFILES" -eq 1 ]]; then
+  echo "==> Building compact AVX-512 experts2.ncx arena..."
+  mkdir -p "$ROOT/data"
+  CKPT=$(python3 -c 'import re,pathlib; m=re.search(r"checkpoint:\s*\"([^\"]+)\"", pathlib.Path("'"$CFG_FILE"'").read_text()); print(m.group(1) if m else "/home/hamb/models/heretic-mxfp4")')
+  NC_CKPT="$CKPT" "$ROOT/build/xf_expfile" build --out "$ROOT/data/experts.ncx"
+  NC_CKPT="$CKPT" "$ROOT/build/xf_expfile2" build --src "$ROOT/data/experts.ncx" --out "$ROOT/data/experts2.ncx"
+  echo "  [ok] Built $ROOT/data/experts2.ncx"
 fi
 
 if [[ "$SETUP_PI" -eq 1 ]]; then

@@ -294,15 +294,25 @@ int main(int argc, char** argv) {
     if (a.cmd == "run") return cmd_run(a, cfg, exe_d, root_d);
     if (a.cmd == "bench") return cmd_bench(a, cfg, exe_d, root_d);
     if (a.cmd == "sweep") return cmd_sweep(a, cfg, exe_d, root_d);
+    if (a.cmd == "topics-build") {
+        std::string script = root_d + "/tools/topics_cluster.py";
+        std::string cmd = "python3 \"" + script + "\"";
+        if (a.has("traces")) cmd += " --traces \"" + a.str("traces") + "\"";
+        if (a.has("base")) cmd += " --base \"" + a.str("base") + "\"";
+        if (a.has("out")) cmd += " --out \"" + a.str("out") + "\"";
+        if (a.has("clusters")) cmd += " --clusters " + std::to_string(a.integer("clusters", 64));
+        return system(cmd.c_str()) == 0 ? 0 : 1;
+    }
 
     fprintf(stderr,
             "NimbleChonk (%s) — Native Linux MoE Engine (core/ + handling/)\n"
             "Usage:\n"
-            "  nimblechonk serve  [--config FILE] [--ckpt DIR] [--host 127.0.0.1] [--port 4001]\n"
-            "  nimblechonk run    [--config FILE] [--ckpt DIR] [--prompt TEXT] [--effort low|high|max] [--show-thinking]\n"
-            "  nimblechonk bench  [--config FILE] [--ckpt DIR] [--tokens N] [--repeat R]\n"
-            "  nimblechonk sweep  [--config FILE] [--ckpt DIR] [--tokens N]\n"
-            "  nimblechonk config [--config FILE] [overrides...]\n"
+            "  nimblechonk serve        [--config FILE] [--ckpt DIR] [--host 127.0.0.1] [--port 4001]\n"
+            "  nimblechonk run          [--config FILE] [--ckpt DIR] [--prompt TEXT] [--effort low|high|max] [--show-thinking]\n"
+            "  nimblechonk bench        [--config FILE] [--ckpt DIR] [--tokens N] [--repeat R]\n"
+            "  nimblechonk sweep        [--config FILE] [--ckpt DIR] [--tokens N]\n"
+            "  nimblechonk topics-build [--traces FILE] [--base FILE] [--out FILE] [--clusters 64]\n"
+            "  nimblechonk config       [--config FILE] [overrides...]\n"
             "Common overrides:\n"
             "  --ram-gb G (24.0)  --ram-reserve-hard-gib G (3.0)  --ram-reserve-soft-gib G (4.0)\n"
             "  --vram-gb G (0=auto)  --vram-reserve-hard-mb M (300)  --vram-reserve-soft-mb M (512)\n"

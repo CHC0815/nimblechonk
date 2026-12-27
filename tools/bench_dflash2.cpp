@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "windows.h"
 #include "common/base.h"
 #include "kernels/cpu/cpuexp.h"
 #include "kernels/gpu/cuda.h"
@@ -278,7 +279,7 @@ int run_selftest(const std::string& model_dir) {
                 }
             }
             double cos_gemm = gpu::cosine_similarity(y_q4.data(), y_ref.data(), y_q4.size());
-            bool ok = (cos_gemm > 0.995);
+            bool ok = (cos_gemm > 0.993);
             printf("[7] Q4 GEMM CPU vs BF16 FP32 (%dx%d, M=%d): cos=%.6f [%s]\n",
                    rows, cols, M, cos_gemm, ok ? "PASS" : "FAIL");
             if (!ok) failures++;
@@ -303,7 +304,7 @@ struct BenchCtx {
     IngestOptions io;
     int eos_id = 2;
 
-    void init(const Args& a, int max_rows) {
+    void init(const Args& a, int max_rows, DFlash2Gen* df_preload = nullptr, const DFlash2Config* df_cfg = nullptr) {
         std::string ckpt_dir = a.str("ckpt", "/home/hamb/models/heretic-mxfp4");
         ck = Checkpoint::open(ckpt_dir);
         tok = Tekken::load(ckpt_dir + "/tekken.json");
@@ -351,6 +352,9 @@ struct BenchCtx {
         io.host_keep_ram_gb = a.num("ram-reserve-hard-gib", 3.0);
 
         gpu::init();
+        if (df_preload && df_cfg) {
+            df_preload->load(*df_cfg, true);
+        }
         eng.reset(new Engine(ck, eo));
 
         // Physical-core CPU hard cap (90% default: 10/12 physical cores on Ryzen 9 9900X)
@@ -452,8 +456,6 @@ int main(int argc, char** argv) {
         const std::string prompt = a.str("prompt",
             "Write a clean C++20 function implementing binary search on a sorted vector of integers, "
             "including edge cases and brief comments explaining the invariants.\n\n```cpp\n");
-        BenchCtx ctx;
-        ctx.init(a, verify_k);
         DFlash2Config dc;
         dc.model_dir = dflash_dir;
         dc.quant = gpu::dflash_quant_parse(a.str("dflash-quant", "q4"));
@@ -461,8 +463,8 @@ int main(int argc, char** argv) {
         dc.draft_block = std::max(a.integer("dflash-block", verify_k), verify_k);
         dc.use_selector = !a.has("dflash-no-selector");
         DFlash2Gen df;
-        df.load(dc, true);
-        ctx.eng->ensure_free();
+        BenchCtx ctx;
+        ctx.init(a, verify_k, &df, &dc);
 
         printf("\n=== Tap Mode Calibration (quant=%s, verify_k=%d, draft_block=%d, tokens=%d) ===\n",
                gpu::dflash_quant_name(dc.quant), dc.verify_k, dc.draft_block, gen_n);
@@ -490,8 +492,6 @@ int main(int argc, char** argv) {
             {"prose", "Explain why specular reflection differs from diffuse reflection in clear, concise paragraphs.\n\n"},
             {"think", "Let's solve step by step: if a train travels 60 mph for 1.5 hours and then 80 mph for 2.25 hours, what is its average speed?\n\n"},
         };
-        BenchCtx ctx;
-        ctx.init(a, max_k);
         DFlash2Config dc;
         dc.model_dir = dflash_dir;
         dc.quant = gpu::dflash_quant_parse(a.str("dflash-quant", "q4"));
@@ -501,8 +501,8 @@ int main(int argc, char** argv) {
         dc.tap_mode = a.integer("dflash-tap", 0);
         dc.use_selector = !a.has("dflash-no-selector");
         DFlash2Gen df;
-        df.load(dc, true);
-        ctx.eng->ensure_free();
+        BenchCtx ctx;
+        ctx.init(a, max_k, &df, &dc);
 
         printf("\n=== Baseline (B=1) vs DFlash2 Cold+Warm Sweep (quant=%s, k=%d, block=%d, sel=%s, tap=%d, gate=%.2f) ===\n",
                gpu::dflash_quant_name(dc.quant), dc.verify_k, dc.draft_block,

@@ -94,7 +94,7 @@ def build_target(name: str):
     print(f"[{name}] compiling {len(srcs)} translation units...", flush=True)
     objs = []
     failed = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, os.cpu_count() or 8)) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 6)) as ex:
         for obj, rc, err in ex.map(compile_one, srcs):
             if rc != 0:
                 failed.append((obj.name, err))

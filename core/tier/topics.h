@@ -40,18 +40,20 @@ void add_row(Library& l, const u32* counts, u64 tokens);
 bool save(const std::string& path, const Library& l, std::string* why);
 LibraryPtr load(const std::string& path, int n_ord, int n_exp, u64 ident, std::string* why);      // null: *why
 
-// The use rates f = (byte / 255)^2 of the rows, as tables: score of a text with use counts c against row r =
-// sum c log(0.9 f_r + 0.1 mean f_r + 1e-4) / sum c; weight of the row = softmax(score / 0.2).
+// The use rates f = (byte / 255)^2 of the rows, as tables: IDF-weighted log-likelihood score against row r,
+// with online exponential-forgetting delta focus on the Worker thread for rapid topic-shift adaptation.
 class Model {
   public:
     explicit Model(LibraryPtr l);
     const Library& lib() const { return *l_; }
     std::vector<double> weights(const std::vector<u32>& counts) const;       // [rows], sum 1; no use at all: equal weights
+    std::vector<double> weights_weighted(const std::vector<f32>& counts) const; // continuous/EMA counts with IDF weighting
     // [n]: how likely each expert is used within a few hundred tokens of a text like that: sum of weight * (1 - exp(-500 f))
     std::vector<f32> predict(const std::vector<double>& w) const;
   private:
     LibraryPtr l_;
     std::vector<f32> lp_;                               // [rows][256]
+    std::vector<f32> idf_;                              // [n] inverse cluster-frequency weighting (0.5..2.0)
     f32 seen_[256];
 };
 
@@ -81,6 +83,8 @@ class Worker {
     bool quit_ = false, job_ = false, ready_ = false;
     u64 gen_ = 0;
     std::vector<u32> counts_;
+    std::vector<u32> prev_counts_;
+    std::vector<f32> ema_counts_;
     std::vector<f32> history_, out_;
     std::thread th_;
 };
@@ -103,8 +107,8 @@ struct Prior {
         }
     }
 };
-// tokens of the conversation after which the prior is computed again
-inline constexpr int UPDATE_AT[] = {20, 40, 60, 100, 200, 350};
+// tokens of the conversation after which the prior is computed again (early lock-on + long-session tracking)
+inline constexpr int UPDATE_AT[] = {12, 24, 48, 80, 140, 240, 400, 700};
 inline constexpr int UPDATES = (int)(sizeof UPDATE_AT / sizeof UPDATE_AT[0]);
 
 // From a prompt of this many tokens on (what the conversation already held included) the library stays out until the next
