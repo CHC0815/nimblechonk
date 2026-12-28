@@ -458,6 +458,191 @@ void quantize_hostmat_mxfp8(HostMat& m) {
     m.kind = MatKind::FP8;
     m.w.swap(qw);
     m.s.swap(qs);
+    m.global_scale = 1.0f;
+}
+
+static inline f32 rht_sign_dense(int i) {
+    u64 x = (u64)i * 0x9E3779B97F4A7C15ull ^ 0xCAFEBABE12345678ull;
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return (x & 1ull) ? 1.0f : -1.0f;
+}
+
+static inline void fwht_dense(f32* a, int n) {
+    for (int len = 1; len < n; len <<= 1) {
+        for (int i = 0; i < n; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                f32 u = a[i + j], v = a[i + j + len];
+                a[i + j] = u + v;
+                a[i + j + len] = u - v;
+            }
+        }
+    }
+    const f32 inv = 1.0f / std::sqrt((f32)n);
+    for (int i = 0; i < n; ++i) a[i] *= inv;
+}
+
+static inline u8 encode_e2m1_code(f32 x) {
+    u8 sign = (x < 0.0f) ? 8u : 0u;
+    f32 a = std::fabs(x);
+    u8 mag = (a < 0.25f) ? 0u : (a < 0.75f) ? 1u : (a < 1.25f) ? 2u : (a < 1.75f) ? 3u :
+             (a < 2.5f)  ? 4u : (a < 3.5f)  ? 5u : (a < 5.0f)  ? 6u : 7u;
+    return sign | mag;
+}
+
+static inline u16 f32_to_fp16_dense(f32 f) {
+    u32 u; memcpy(&u, &f, 4);
+    u32 s = (u >> 16) & 0x8000u;
+    int e = (int)((u >> 23) & 0xFFu) - 127 + 15;
+    u32 m = u & 0x7FFFFFu;
+    if (e <= 0) {
+        if (e < -10) return (u16)s;
+        m = (m | 0x800000u) >> (1 - e);
+        return (u16)(s | ((m + 0x1000u) >> 13));
+    } else if (e >= 31) {
+        return (u16)(s | 0x7BFFu);
+    }
+    return (u16)(s | ((u32)e << 10) | ((m + 0x1000u) >> 13));
+}
+
+void quantize_hostmat_rht128_nvfp4(HostMat& m) {
+    if (m.kind == MatKind::NVFP4 || m.rows <= 0 || m.cols <= 0 || (m.cols % 128) != 0) return;
+    const int rows = m.rows, cols = m.cols;
+    f32 signs[128];
+    for (int i = 0; i < 128; ++i) signs[i] = rht_sign_dense(i);
+    const int nt = std::max(1, std::min((int)std::thread::hardware_concurrency() / 2, std::max(1, rows / 64)));
+
+    // Pass 1: rotate rows on the fly to find exact tensor global_amax (zero full-matrix f32 allocation!)
+    std::vector<f32> th_amax((size_t)nt, 0.0f);
+    auto amax_worker = [&](int tid, int r0, int r1) {
+        std::vector<f32> row((size_t)cols);
+        f32 am = 0.0f;
+        for (int r = r0; r < r1; ++r) {
+            for (int c = 0; c < cols; ++c) row[(size_t)c] = host_mat_get(m, r, c);
+            for (int c = 0; c < cols; c += 128) {
+                for (int j = 0; j < 128; ++j) row[(size_t)(c + j)] *= signs[j];
+                fwht_dense(row.data() + c, 128);
+                for (int j = 0; j < 128; ++j) { f32 a = std::fabs(row[(size_t)(c + j)]); if (a > am) am = a; }
+            }
+        }
+        th_amax[(size_t)tid] = am;
+    };
+    {
+        std::vector<std::thread> th;
+        for (int t = 1; t < nt; ++t) th.emplace_back(amax_worker, t, (int)((i64)rows * t / nt), (int)((i64)rows * (t + 1) / nt));
+        amax_worker(0, 0, (int)((i64)rows / nt));
+        for (auto& t : th) t.join();
+    }
+    f32 global_amax = 0.0f;
+    for (f32 a : th_amax) if (a > global_amax) global_amax = a;
+    const f32 S_glob = (global_amax > 0.0f) ? (global_amax / (6.0f * 448.0f)) : 1.0f;
+
+    // Pass 2: rotate and pack E2M1 nibbles + block-16 FP8 E4M3 local scales
+    std::vector<u8> qw((size_t)rows * (size_t)(cols / 2));
+    std::vector<u8> qs((size_t)rows * (size_t)(cols / 16));
+    auto pack_worker = [&](int r0, int r1) {
+        std::vector<f32> row((size_t)cols);
+        for (int r = r0; r < r1; ++r) {
+            for (int c = 0; c < cols; ++c) row[(size_t)c] = host_mat_get(m, r, c);
+            for (int c = 0; c < cols; c += 128) {
+                for (int j = 0; j < 128; ++j) row[(size_t)(c + j)] *= signs[j];
+                fwht_dense(row.data() + c, 128);
+            }
+            u8* dw = qw.data() + (size_t)r * (size_t)(cols / 2);
+            u8* ds = qs.data() + (size_t)r * (size_t)(cols / 16);
+            for (int b = 0; b < cols / 16; ++b) {
+                const f32* bp = row.data() + (size_t)b * 16;
+                f32 am = 0.0f;
+                for (int j = 0; j < 16; ++j) { f32 a = std::fabs(bp[j]); if (a > am) am = a; }
+                u8 s_e4 = 0;
+                f32 inv_sc = 0.0f;
+                if (am > 0.0f) {
+                    f32 want = std::min(448.0f, am / (6.0f * S_glob));
+                    s_e4 = f32_to_e4m3(want);
+                    if ((s_e4 & 0x7Fu) == 0x7Fu) s_e4 = 0x7Eu; // clamp max finite 448
+                    f32 sc = e4m3_to_f32(s_e4) * S_glob;
+                    if (sc > 0.0f) inv_sc = 1.0f / sc;
+                }
+                ds[b] = s_e4;
+                u8* out_b = dw + (size_t)b * 8;
+                for (int k = 0; k < 8; ++k) {
+                    u8 c0 = encode_e2m1_code(bp[2 * k] * inv_sc);
+                    u8 c1 = encode_e2m1_code(bp[2 * k + 1] * inv_sc);
+                    out_b[k] = (u8)(c0 | (c1 << 4));
+                }
+            }
+        }
+    };
+    {
+        std::vector<std::thread> th;
+        for (int t = 1; t < nt; ++t) th.emplace_back(pack_worker, (int)((i64)rows * t / nt), (int)((i64)rows * (t + 1) / nt));
+        pack_worker(0, (int)((i64)rows / nt));
+        for (auto& t : th) t.join();
+    }
+    m.kind = MatKind::NVFP4;
+    m.w.swap(qw);
+    m.s.swap(qs);
+    m.global_scale = S_glob;
+}
+
+void quantize_hostmat_rht64_q6(HostMat& m) {
+    if (m.kind == MatKind::Q6_RHT64 || m.rows <= 0 || m.cols <= 0 || (m.cols % 64) != 0) return;
+    const int rows = m.rows, cols = m.cols;
+    f32 signs[64];
+    for (int i = 0; i < 64; ++i) signs[i] = rht_sign_dense(i);
+    const int nt = std::max(1, std::min((int)std::thread::hardware_concurrency() / 2, std::max(1, rows / 64)));
+
+    std::vector<u8> qw((size_t)rows * (size_t)(cols * 3 / 4));
+    std::vector<u8> qs((size_t)rows * (size_t)(cols / 32) * 2);
+    auto pack_worker = [&](int r0, int r1) {
+        std::vector<f32> row((size_t)cols);
+        for (int r = r0; r < r1; ++r) {
+            for (int c = 0; c < cols; ++c) row[(size_t)c] = host_mat_get(m, r, c);
+            for (int c = 0; c < cols; c += 64) {
+                for (int j = 0; j < 64; ++j) row[(size_t)(c + j)] *= signs[j];
+                fwht_dense(row.data() + c, 64);
+            }
+            u8* dw = qw.data() + (size_t)r * (size_t)(cols * 3 / 4);
+            u16* ds = (u16*)(qs.data() + (size_t)r * (size_t)(cols / 32) * 2);
+            for (int b = 0; b < cols / 32; ++b) {
+                const f32* bp = row.data() + (size_t)b * 32;
+                f32 am = 0.0f;
+                for (int j = 0; j < 32; ++j) { f32 a = std::fabs(bp[j]); if (a > am) am = a; }
+                f32 sc = am / 31.0f;
+                u16 sh = f32_to_fp16_dense(sc);
+                ds[b] = sh;
+                // Decode exact fp16 scale back for minimal rounding bias
+                u32 hs = (u32)(sh >> 15) << 31, he = (sh >> 10) & 31u, hm = sh & 1023u, hu = 0;
+                if (he == 0) {
+                    if (hm != 0) { int sft = 0; while ((hm & 1024u) == 0) { hm <<= 1; sft++; } hm &= 1023u; hu = hs | ((127u - 15u - sft) << 23) | (hm << 13); }
+                } else hu = hs | ((he + 112u) << 23) | (hm << 13);
+                f32 sc_exact = 0.0f; memcpy(&sc_exact, &hu, 4);
+                f32 inv_sc = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+                u8* ob = dw + (size_t)b * 24;
+                for (int g = 0; g < 8; ++g) {
+                    u32 u0 = (u32)(std::clamp((int)std::nearbyintf(bp[4 * g + 0] * inv_sc), -31, 31) + 32);
+                    u32 u1 = (u32)(std::clamp((int)std::nearbyintf(bp[4 * g + 1] * inv_sc), -31, 31) + 32);
+                    u32 u2 = (u32)(std::clamp((int)std::nearbyintf(bp[4 * g + 2] * inv_sc), -31, 31) + 32);
+                    u32 u3 = (u32)(std::clamp((int)std::nearbyintf(bp[4 * g + 3] * inv_sc), -31, 31) + 32);
+                    u32 pk = u0 | (u1 << 6) | (u2 << 12) | (u3 << 18);
+                    ob[3 * g + 0] = (u8)(pk & 0xFFu);
+                    ob[3 * g + 1] = (u8)((pk >> 8) & 0xFFu);
+                    ob[3 * g + 2] = (u8)((pk >> 16) & 0xFFu);
+                }
+            }
+        }
+    };
+    {
+        std::vector<std::thread> th;
+        for (int t = 1; t < nt; ++t) th.emplace_back(pack_worker, (int)((i64)rows * t / nt), (int)((i64)rows * (t + 1) / nt));
+        pack_worker(0, (int)((i64)rows / nt));
+        for (auto& t : th) t.join();
+    }
+    m.kind = MatKind::Q6_RHT64;
+    m.w.swap(qw);
+    m.s.swap(qs);
+    m.global_scale = 1.0f;
 }
 
 HostMat concat_rows(const std::vector<const HostMat*>& parts) {

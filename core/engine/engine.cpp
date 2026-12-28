@@ -893,7 +893,11 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         memcpy(k.r_sc, hb.r_sc, sizeof(k.r_sc));
         k.g_mix = upload_f32(hb.g_mix, H, "attention_norm");
         if (k.spec.mixer == 'M') {
-            if (opt_.dense_fp8) {
+            if (opt_.gdp_nvfp4) {
+                quantize_hostmat_rht128_nvfp4(hb.gdp.wqkvg);
+                quantize_hostmat_mxfp8(hb.gdp.wdb);
+                quantize_hostmat_mxfp8(hb.gdp.wo);
+            } else if (opt_.dense_fp8) {
                 quantize_hostmat_mxfp8(hb.gdp.wqkvg);
                 quantize_hostmat_mxfp8(hb.gdp.wdb);
                 quantize_hostmat_mxfp8(hb.gdp.wo);
@@ -926,6 +930,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             k.wo = gpu::mat_upload(hb.att.wo);
             gpu::AttOpts ao;
             ao.fp8 = opt_.kv_fp8;
+            ao.host_kv = opt_.kv_host_kv;
             ao.fp8_query = opt_.iq_fp8;
             ao.grow = opt_.kv_grow;
             ao.chunk_bytes = opt_.kv_chunk;
@@ -988,9 +993,13 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         m.g_out = upload_f32(hh.g_out, H, "norm.weight");
         if (hh.out.rows != c.vocab || hh.out.cols != c.dim) die("engine: output.weight shape does not match the configuration");
         h2_on_ = false;
-        if (opt_.dense_fp8 && opt_.dflash_taps) {
+        if (opt_.head_q6) {
+            quantize_hostmat_rht64_q6(hh.out);
+            h2_why_ = "head_q6";
+            opt_.draft_head = false;
+        } else if (opt_.head_fp8 || (opt_.dense_fp8 && opt_.dflash_taps)) {
             quantize_hostmat_mxfp8(hh.out);
-            h2_why_ = "dense_fp8";
+            h2_why_ = opt_.head_fp8 ? "head_fp8" : "dense_fp8";
             opt_.draft_head = false;
         } else if (!opt_.head2) h2_why_ = "off";
         else if (!gpu::linear_pack12()) h2_why_ = "packing off";

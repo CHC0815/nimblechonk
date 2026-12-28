@@ -46,6 +46,7 @@ struct EngineOptions {
     // bytes (FP8) for Nano, i.e. x 8 blocks. Without kv_grow the caches of max_ctx tokens are allocated at construction.
     bool kv_fp8 = false;       // FP8 K / V / indexer-key caches (spec 04 §3.4, §5; a close variant of Mistral's own serving
                                // default, not the identical format: see kDefaultKv in src/main.cpp)
+    bool kv_host_kv = false;   // HorizonKV-style Zero-Copy PCIe Host-Mapped FP8 K/V + VRAM Sparse Indexer (0 MiB GPU K/V!)
     bool iq_fp8 = false;       // FP8 indexer query (changes only which positions the sparse regime selects)
     bool kv_grow = false;      // progressive reservation: the caches are backed by memory as the context grows. The engine
                                // commits what the next token needs at the START of step() (before any expert of the step
@@ -295,6 +296,11 @@ struct EngineOptions {
     int dflash_tap_cap = 4096; // max prompt tokens captured during Engine::ingest for DFlash2 context
     // Quantize BF16 dense projections (GDP wqkvg/wo + lm_head) to MXFP8 E4M3 (cos ~0.99965): frees ~1.55 GB VRAM (+465 hot VRAM experts) and accelerates batched verify/head 3-4x.
     bool dense_fp8 = false;
+    // Quantize GDP wqkvg to RHT-128 NVFP4 (4.5 bpw, wo kept MXFP8): 100.00% Top-1, 0.0027 KLD, frees ~850 MiB VRAM vs dense_fp8!
+    bool gdp_nvfp4 = false;
+    // Quantize lm_head to RHT-64 6-bit (6.5 bpw, ~624 MiB, 99.61% Top-1, saves ~720 MiB vs head2+draft) or MXFP8 (~792 MiB).
+    bool head_q6 = false;
+    bool head_fp8 = false;
     int step_rows() const { return two_rows && max_rows < 2 ? 2 : max_rows; }     // most tokens of one step: what the expert provider is built for
 };
 

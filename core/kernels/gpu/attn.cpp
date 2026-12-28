@@ -36,6 +36,7 @@
 //
 // All sizes are compile-time defines of the NVRTC module (cached per shape); nothing is specialised to Nano.
 #include "attn.h"
+#include "graph.h"
 #include "vram.h"
 #include <algorithm>
 #include <climits>
@@ -865,10 +866,12 @@ struct AttShared {
 struct CacheArr {
     const char* name = "";
     dptr p = 0;
+    void* host_p = nullptr;     // non-null when backed by zero-copy pinned host-mapped memory (host_kv)
+    bool host_mapped = false;
     size_t stride = 0;          // bytes per token
     size_t total = 0;           // bytes of max_ctx tokens
     size_t reserved = 0;        // bytes of the address range (0: plain allocation of `total` bytes)
-    size_t committed = 0;       // bytes backed by device memory
+    size_t committed = 0;       // bytes backed by memory
     struct Chunk { size_t off, bytes; u64 handle; };
     std::vector<Chunk> chunks;
 };
@@ -942,6 +945,23 @@ static u64 commit_checked(dptr p, size_t bytes, const char* what, int rows_now, 
 static bool arr_grow(AttCore* a, CacheArr& r, int rows, std::string* err = nullptr) {
     const size_t need = (size_t)rows * r.stride;
     if (need <= r.committed) return true;
+    if (r.host_mapped) {
+        size_t nb = r.committed ? r.committed * 2 : ((size_t)4096 * r.stride);
+        if (nb < need) nb = need;
+        if (nb > r.total) nb = r.total;
+        nb = (nb + 65535u) & ~(size_t)65535u;
+        dptr np = 0;
+        void* nh = alloc_mapped(nb, &np);
+        sync();
+        if (a->len > 0 && r.host_p) memcpy(nh, r.host_p, (size_t)a->len * r.stride);
+        if (r.host_p) free_pinned(r.host_p);
+        r.host_p = nh;
+        r.p = np;
+        r.committed = nb;
+        if (a->o.fp8 && &r == &a->arr[0]) { a->K = a->V = r.p; }
+        graphs_clear();
+        return true;
+    }
     const size_t gran = vmm_granularity();
     while (r.committed < need) {
         // growth step: the chunk size, or 1/8 of what is committed once that is larger (keeps the number of mappings
@@ -961,6 +981,7 @@ static bool arr_grow(AttCore* a, CacheArr& r, int rows, std::string* err = nullp
 
 // what arr_grow(r, rows) would commit (same steps)
 static size_t arr_grow_bytes(const AttCore* a, const CacheArr& r, int rows) {
+    if (r.host_mapped) return 0; // pinned host RAM, 0 GPU VRAM
     const size_t need = (size_t)rows * r.stride, gran = vmm_granularity();
     size_t c = r.committed;
     while (c < need) {
@@ -1090,6 +1111,14 @@ AttCore* attn_create(const AttDims& d, const std::vector<f32>& qn_w, const std::
     for (int x = 0; x < a->narr; x++) {
         CacheArr& r = a->arr[x];
         r.total = (size_t)max_ctx * r.stride;
+        if (o.fp8 && o.host_kv && x == 0) {
+            r.host_mapped = true;
+            const int init_rows = a->progressive ? std::min(max_ctx, 4096) : max_ctx;
+            const size_t nb = (((size_t)init_rows * r.stride) + 65535u) & ~(size_t)65535u;
+            r.host_p = alloc_mapped(nb, &r.p);
+            r.committed = nb;
+            continue;
+        }
         if (a->progressive) {
             const size_t gran = vmm_granularity();
             r.reserved = (r.total + gran - 1) / gran * gran;
@@ -1114,7 +1143,8 @@ void attn_destroy(AttCore* a) {
     sync();
     for (int x = 0; x < a->narr; x++) {
         CacheArr& r = a->arr[x];
-        if (r.reserved) { arr_release_from(r, 0); vmm_unreserve(r.p, r.reserved); }
+        if (r.host_mapped) { if (r.host_p) free_pinned(r.host_p); r.host_p = nullptr; r.p = 0; }
+        else if (r.reserved) { arr_release_from(r, 0); vmm_unreserve(r.p, r.reserved); }
         else release(r.p);
     }
     release(a->qnw); release(a->qnb); release(a->knw); release(a->knb);
@@ -1162,6 +1192,7 @@ void attn_trim(AttCore* a, int tokens) {
     bool synced = false;
     for (int x = 0; x < a->narr; x++) {
         CacheArr& r = a->arr[x];
+        if (r.host_mapped) continue;
         size_t keep = r.chunks.size();
         while (keep > 1 && r.chunks[keep - 1].off >= (size_t)tokens * r.stride) keep--;
         if (keep == r.chunks.size()) continue;
@@ -1282,10 +1313,30 @@ void attn_reset(AttCore* a) {
     a->len = 0;
     if (!a->progressive) return;
     bool extra = false;
-    for (int x = 0; x < a->narr; x++) extra = extra || a->arr[x].chunks.size() > 1;
+    for (int x = 0; x < a->narr; x++) {
+        if (a->arr[x].host_mapped) {
+            if (a->arr[x].committed > (size_t)8192 * a->arr[x].stride) extra = true;
+        } else {
+            extra = extra || a->arr[x].chunks.size() > 1;
+        }
+    }
     if (!extra) return;
     sync();                                              // queued kernels may still read the chunks being released
-    for (int x = 0; x < a->narr; x++) arr_release_from(a->arr[x], 1);
+    for (int x = 0; x < a->narr; x++) {
+        CacheArr& r = a->arr[x];
+        if (r.host_mapped) {
+            if (r.committed > (size_t)8192 * r.stride) {
+                const size_t nb = (((size_t)std::min(a->max_ctx, 4096) * r.stride) + 65535u) & ~(size_t)65535u;
+                if (r.host_p) free_pinned(r.host_p);
+                r.host_p = alloc_mapped(nb, &r.p);
+                r.committed = nb;
+                if (a->o.fp8 && x == 0) { a->K = a->V = r.p; }
+                graphs_clear();
+            }
+        } else {
+            arr_release_from(r, 1);
+        }
+    }
 }
 int attn_len(AttCore* a) { return a->len; }
 void attn_truncate(AttCore* a, int len) {
@@ -1326,7 +1377,7 @@ size_t attn_bytes_per_token(const AttCore* a) {
 }
 size_t attn_bytes_committed(const AttCore* a) {
     size_t n = 0;
-    for (int x = 0; x < a->narr; x++) n += a->arr[x].committed;
+    for (int x = 0; x < a->narr; x++) if (!a->arr[x].host_mapped) n += a->arr[x].committed;
     return n;
 }
 int attn_capacity(const AttCore* a) {
@@ -1399,7 +1450,7 @@ size_t attn_reserve_bytes(const AttCore* a, int tokens) {
 void attn_release_memory(AttCore* a) {
     if (!a->progressive) die("attn_release_memory: the caches of this core do not grow on demand");
     sync();
-    for (int x = 0; x < a->narr; x++) arr_release_from(a->arr[x], 0);
+    for (int x = 0; x < a->narr; x++) if (!a->arr[x].host_mapped) arr_release_from(a->arr[x], 0);
 }
 void attn_lend(AttCore* a, const AttCore* w) {
     const AttCore* o = w ? w : a;

@@ -238,6 +238,7 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     if (key == "memory.kv_window") return need_int(c.memory.kv_window);
     if (key == "memory.kv_sink") return need_int(c.memory.kv_sink);
     if (key == "memory.kv_fp8") return need_bool(c.memory.kv_fp8);
+    if (key == "memory.kv_host_kv") return need_bool(c.memory.kv_host_kv);
     if (key == "memory.iq_fp8") return need_bool(c.memory.iq_fp8);
     if (key == "memory.kv_grow") return need_bool(c.memory.kv_grow);
     if (key == "memory.lock_memory") return need_bool(c.memory.lock_memory);
@@ -245,6 +246,9 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     // core.* (and cpu.* aliases)
     if (key == "core.pack12") return need_bool(c.core.pack12);
     if (key == "core.dense_fp8") return need_bool(c.core.dense_fp8);
+    if (key == "core.gdp_nvfp4") return need_bool(c.core.gdp_nvfp4);
+    if (key == "core.head_q6") return need_bool(c.core.head_q6);
+    if (key == "core.head_fp8") return need_bool(c.core.head_fp8);
     if (key == "core.fuse_db") return need_bool(c.core.fuse_db);
     if (key == "core.head2") return need_bool(c.core.head2);
     if (key == "core.draft_head") return need_bool(c.core.draft_head);
@@ -271,6 +275,16 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     if (key == "core.ingest_keep_ram_gb") return need_dbl(c.core.ingest_keep_ram_gb);
     if (key == "core.gpu_sample") return need_bool(c.core.gpu_sample);
     if (key == "core.mtp_spec") return need_bool(c.core.mtp_spec);
+    if (key == "core.mtp_experts") {
+        if (!need_int(c.core.mtp_experts)) return false;
+        c.core.mtp_experts = std::clamp(c.core.mtp_experts, 16, 512);
+        return true;
+    }
+    if (key == "core.mtp_bits") {
+        if (!need_int(c.core.mtp_bits)) return false;
+        if (c.core.mtp_bits != 2 && c.core.mtp_bits != 4) { err = "core.mtp_bits must be 2 or 4"; return false; }
+        return true;
+    }
     if (key == "core.slab_chunk") return need_int(c.core.slab_chunk);
     if (key == "core.gpu_experts") return need_int(c.core.gpu_experts);
     if (key == "core.handover_mb") return need_dbl(c.core.handover_mb);
@@ -632,6 +646,7 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              "  kv_window: %d\n"
              "  kv_sink: %d\n"
              "  kv_fp8: %s\n"
+             "  kv_host_kv: %s\n"
              "  iq_fp8: %s\n"
              "  kv_grow: %s\n"
              "  lock_memory: %s\n"
@@ -639,10 +654,15 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              "core:\n"
              "  pack12: %s\n"
              "  dense_fp8: %s\n"
+             "  gdp_nvfp4: %s\n"
+             "  head_q6: %s\n"
+             "  head_fp8: %s\n"
              "  fuse_db: %s\n"
              "  head2: %s\n"
              "  draft_head: %s\n"
              "  mtp_spec: %s\n"
+             "  mtp_experts: %d\n"
+             "  mtp_bits: %d\n"
              "  ffn1: %s\n"
              "  ffn_cols: %s\n"
              "  graphs: %s\n"
@@ -723,15 +743,21 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              c.memory.kv_window,
              c.memory.kv_sink,
              b(c.memory.kv_fp8),
+             b(c.memory.kv_host_kv),
              b(c.memory.iq_fp8),
              b(c.memory.kv_grow),
              b(c.memory.lock_memory),
              b(c.core.pack12),
              b(c.core.dense_fp8),
+             b(c.core.gdp_nvfp4),
+             b(c.core.head_q6),
+             b(c.core.head_fp8),
              b(c.core.fuse_db),
              b(c.core.head2),
              b(c.core.draft_head),
              b(c.core.mtp_spec),
+             c.core.mtp_experts,
+             c.core.mtp_bits,
              b(c.core.ffn1),
              b(c.core.ffn_cols),
              b(c.core.graphs),

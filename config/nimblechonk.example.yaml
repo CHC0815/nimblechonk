@@ -14,21 +14,27 @@ memory:
   vram_reserve_hard_mb: 300.0  # HARD NVML floor (EngineOptions::vram_floor): >= 300 MiB free on GPU
   vram_reserve_soft_mb: 352.0  # SOFT reserve (EngineOptions::vram_reserve & vram_headroom; +48 VRAM experts)
   vram_gb: 0.0                 # 0 = auto-fill remaining VRAM; >0 = explicit cap
-  max_ctx: 262144              # Context window (up to 1048576)
+  max_ctx: 524288              # Context window (2^19 = 512K default with kv_host_kv; up to 1048576)
   kv_window: 0                 # DuoAttention Sink+Window KV cap (0 = off / exact DSA; e.g. 16384 bounds KV VRAM)
   kv_sink: 64                  # Number of initial sink tokens preserved when kv_window compacts KV
   kv_fp8: true
+  kv_host_kv: true             # HorizonKV-style Zero-Copy PCIe Host-Mapped FP8 K/V + VRAM Sparse Indexer (0 MiB GPU K/V!)
   iq_fp8: true
   kv_grow: true
   lock_memory: true
 
 core:
   pack12: true                 # 12-bit lossless BF16 dense packing
-  dense_fp8: true              # MXFP8 GDP dense weights (+1.06 GB VRAM = +320 more hot MXFP4 experts, fma.rn.f16x2)
+  dense_fp8: true              # MXFP8 fallback for GDP weights when gdp_nvfp4 is false
+  gdp_nvfp4: true              # RHT-128 NVFP4 GDP wqkvg + MXFP8 wo (100% Top-1, 0.00034 med KLD, +850 MiB VRAM!)
+  head_q6: false               # Optional RHT-64 6-bit lm_head (99.61% Top-1, +720 MiB VRAM; great for 12 GB GPUs)
+  head_fp8: false              # Optional MXFP8 lm_head independent of dflash2
   fuse_db: true
-  head2: true                  # Two-pass certified output head (0.40 ms/tok on B=1/MTP)
+  head2: true                  # Two-pass certified output head (lossless BF16, fastest warm decode)
   draft_head: true             # Certified 2-bit speculative output head
-  mtp_spec: true               # Built-in MTP B=2 speculation (200+ tok/s warm decode; auto-disabled if dflash2.enabled)
+  mtp_spec: true               # Built-in MTP B=2 speculation (auto-disabled if dflash2.enabled)
+  mtp_experts: 192             # Hot MTP routed experts in VRAM (64..512)
+  mtp_bits: 2                  # MTP expert precision (2 or 4 bits)
   ffn1: true                   # Single-launch sparse-column FFN
   ffn_cols: true
   graphs: true                 # Host-gated CUDA graphs

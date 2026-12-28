@@ -1566,13 +1566,40 @@ GemmPlan gemm_plan_mv(const Mat& W, int M) {
     return p;
 }
 
+static void gemm_rht_strip(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, const char* who) {
+    const int b_rht = (W.kind == MatKind::NVFP4) ? 128 : 64;
+    // Rotate X [M][cols] -> temporary X_rot [M][cols]
+    const size_t x_bytes = (size_t)M * (size_t)W.cols * sizeof(f32);
+    dptr x_rot = alloc(x_bytes);
+    rht_rotate_batch(X, ldx, x_rot, M, W.cols, b_rht);
+    // Decode W[r0..r0+nr) in 1024-row BF16 strips (6 MiB) and run native BF16 Tensor Core GEMM!
+    const int strip_rows = std::min(nr, 1024);
+    dptr w_bf16 = alloc((size_t)strip_rows * (size_t)W.cols * 2u + 64u);
+    for (int s = 0; s < nr; s += strip_rows) {
+        const int cur = std::min(strip_rows, nr - s);
+        mat_decode_bf16_rows(W, r0 + s, cur, w_bf16);
+        Mat mbf{MatKind::BF16, cur, W.cols, w_bf16, 0, 1.0f};
+        gemm_run(make_op(mbf, who), x_rot, W.cols, Y + (size_t)s * 4u, ldy, M, flags, clamp, who);
+    }
+    release(w_bf16);
+    release(x_rot);
+}
+
 void gemm_ex(const Mat& W, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp) {
+    if (W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) {
+        gemm_rht_strip(W, 0, W.rows, X, ldx, Y, ldy, M, flags, clamp, "gemm");
+        return;
+    }
     gemm_run(make_op(W, "gemm"), X, ldx, Y, ldy, M, flags, clamp, "gemm");
 }
 void gemm(const Mat& W, dptr X, dptr Y, int M) { gemm_ex(W, X, W.cols, Y, W.rows, M, 0, 0.0f); }
 
 void gemm_range(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp) {
     if (r0 < 0 || nr < 1 || r0 > W.rows - nr) die("gemm_range: rows [%d, %d + %d) of a %d-row matrix", r0, r0, nr, W.rows);
+    if (W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) {
+        gemm_rht_strip(W, r0, nr, X, ldx, Y, ldy, M, flags, clamp, "gemm_range");
+        return;
+    }
     WOp o = make_op(W, "gemm_range");          // a packed-12 matrix is verified WHOLE here
     if (o.kind == K_P12) {
         o.xp += 4 * (size_t)r0;                 // rowptr of the range (entries are absolute indices into the table)
@@ -1646,6 +1673,7 @@ void gemm_mv_parts_run(dptr key, int rows, int cols, dptr X, int ldx, dptr Y, in
 
 MvForm gemm_mv_form(const Mat& W) {
     if (W.kind == MatKind::FP8) return {K_FP8, W.cols};
+    if (W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) return {K_BF16, W.cols};
     if (mat_is_mix11(W)) return {K_P12, W.cols};   // (the pass opens it to 12-bit rows, mix11.h)
     // make_op checks a packed matrix once, with two copies from the device: done here, before anything is queued. Inside the
     // first pass each of them waits for the GPU (0.3 s for 4,000 tokens)

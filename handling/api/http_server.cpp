@@ -327,6 +327,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
 
     eo.max_ctx = cfg.memory.max_ctx;
     eo.kv_fp8 = cfg.memory.kv_fp8;
+    eo.kv_host_kv = cfg.memory.kv_host_kv;
     eo.iq_fp8 = cfg.memory.iq_fp8;
     eo.kv_grow = cfg.memory.kv_grow;
     double soft_mb = vram_reserve_soft_mb;
@@ -346,6 +347,9 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.sched = 1;
     eo.fuse = true;
     eo.dense_fp8 = cfg.core.dense_fp8;
+    eo.gdp_nvfp4 = cfg.core.gdp_nvfp4;
+    eo.head_q6 = cfg.core.head_q6;
+    eo.head_fp8 = cfg.core.head_fp8;
     eo.fuse_db = cfg.core.fuse_db;
     eo.rank_sum = true;
     eo.regrow = true;
@@ -354,6 +358,8 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.draft_head = use_draft_head = cfg.core.draft_head;
     bool mtp_on = cfg.core.mtp_spec;
     eo.mtp = mtp_on;
+    eo.mtp_experts = cfg.core.mtp_experts;
+    eo.mtp_bits = cfg.core.mtp_bits;
     eo.two_rows = mtp_on;
     mtp_spec.on = mtp_on;
     eo.ffn1 = cfg.core.ffn1;

@@ -41,12 +41,18 @@ struct HostMat { MatKind kind; int rows, cols; std::vector<u8> w;   // BF16: row
 namespace nc::gpu {
 
 // Device matrix, row-major, the host bytes unchanged:
-//   FP8 : w = rows*cols E4M3 bytes, s = rows*(cols/32) E8M0 bytes; W[r][c] = e4m3(w[r*cols+c]) * 2^(s[r*(cols/32)+c/32]-127)
-//   BF16: w = rows*cols little-endian u16 (the upper half of the fp32 bit pattern), s = 0
+//   FP8      : w = rows*cols E4M3 bytes, s = rows*(cols/32) E8M0 bytes
+//   BF16     : w = rows*cols little-endian u16, s = 0
+//   NVFP4    : w = rows*(cols/2) E2M1 nibbles (RHT-128 rotated), s = rows*(cols/16) E4M3 bytes, global_scale = tensor scale
+//   Q6_RHT64 : w = rows*(cols*3/4) packed 6-bit (RHT-64 rotated), s = rows*(cols/32)*2 FP16 bytes
 // w must be 16-byte aligned. mat_upload puts w and s in ONE allocation (s = w + padded weight bytes).
-struct Mat { MatKind kind; int rows, cols; dptr w, s; };
+struct Mat { MatKind kind; int rows, cols; dptr w, s; f32 global_scale = 1.0f; };
 Mat  mat_upload(const HostMat&);          // validates sizes and (FP8) the absence of the NaN codes 0x7F / 0xFF
 void mat_release(Mat&);                   // only for a Mat returned by mat_upload
+
+// Helpers for prefill GEMM on RHT-rotated quantized matrices (NVFP4 / Q6_RHT64)
+void rht_rotate_batch(dptr X, int ldx, dptr X_rot, int M, int cols, int block_len);
+void mat_decode_bf16_rows(const Mat& W, int r0, int nr, dptr dst_bf16);
 
 // y[b][r] = sum_c W[r][c] x[b][c]        x: [B][cols] fp32, y: [B][rows] fp32, fp32 accumulation
 void mv(const Mat& W, dptr x, dptr y, int B);

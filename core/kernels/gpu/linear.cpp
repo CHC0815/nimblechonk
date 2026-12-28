@@ -42,8 +42,23 @@ __device__ __forceinline__ uint4 mv_ld4_ef(const void* q, u64 p) { uint4 v; asm(
 __device__ __forceinline__ float sc1(u32 s) { return __uint_as_float(((s >> 1) + 64u) << 23); }
 __device__ __forceinline__ float sc2(u32 s) { return __uint_as_float(((s - (s >> 1)) + 63u) << 23); }
 
-// E4M3 -> FP16x2 hardware decode (Blackwell/Ada) + FP32x2 -> FP16x2 pack
-__device__ __forceinline__ u32 e4m3x2_f16x2(u32 pair16) { u32 h2; asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((unsigned short)pair16)); return h2; }
+// E4M3 -> FP16x2 hardware decode (Blackwell/Ada) with bit-exact sm_80 fallback + FP32x2 -> FP16x2 pack
+__device__ __forceinline__ u32 e4m3_to_f16_sw(u32 b) {
+    u32 s = (b & 0x80u) << 8, e = (b >> 3) & 0xFu, m = b & 0x7u;
+    if (e == 0) {
+        if (m == 0) return s;
+        u32 sh = (m >= 4u) ? 0u : (m >= 2u ? 1u : 2u);
+        return s | ((8u - sh) << 10) | (((m << (sh + 1u)) & 0x7u) << 7);
+    }
+    return s | ((e + 8u) << 10) | (m << 7);
+}
+__device__ __forceinline__ u32 e4m3x2_f16x2(u32 pair16) {
+#if __CUDA_ARCH__ >= 890
+    u32 h2; asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((unsigned short)pair16)); return h2;
+#else
+    return e4m3_to_f16_sw(pair16 & 0xFFu) | (e4m3_to_f16_sw((pair16 >> 8) & 0xFFu) << 16);
+#endif
+}
 __device__ __forceinline__ u32 f32x2_f16x2(float a, float b) { u32 h2; asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(h2) : "f"(a), "f"(b)); return h2; }
 __device__ __forceinline__ u32 hfma2(u32 a, u32 b, u32 c) { u32 d; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d; }
 __device__ __forceinline__ u32 hadd2(u32 a, u32 b) { u32 d; asm("add.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b)); return d; }
@@ -1441,7 +1456,373 @@ void ffn1_part(size_t bytes) {                             // room for the parti
 int pow2floor(int v) { int p = 1; while (p * 2 <= v) p *= 2; return p; }
 // do the device ranges [a, a + na) and [b, b + nb) (bytes) share a byte?
 bool overlaps(dptr a, size_t na, dptr b, size_t nb) { return a && b && a < b + nb && b < a + na; }
-const char* kind_name(MatKind k) { return k == MatKind::FP8 ? "FP8" : "BF16"; }
+const char* kind_name(MatKind k) {
+    switch (k) {
+        case MatKind::FP8: return "FP8";
+        case MatKind::BF16: return "BF16";
+        case MatKind::NVFP4: return "NVFP4";
+        case MatKind::Q6_RHT64: return "Q6_RHT64";
+    }
+    return "?";
+}
+
+// --- Online RHT (FWHT-64 / FWHT-128) + NVFP4 (4.5 bpw) + Q6_RHT64 (6.5 bpw) GPU kernels ---
+static const char* QUANT_RHT_SRC = R"CUDA(
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+__device__ __forceinline__ float rht_sgn_dev(int i) {
+    u64 x = (u64)i * 0x9E3779B97F4A7C15ull ^ 0xCAFEBABE12345678ull;
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return (x & 1ull) ? 1.0f : -1.0f;
+}
+
+__device__ __forceinline__ float e4m3_to_f32_dev(u32 b) {
+    u32 s = (b & 0x80u) << 24, e = (b >> 3) & 0xFu, m = b & 0x7u;
+    if (e == 0) {
+        if (m == 0) return __uint_as_float(s);
+        float v = (float)m * (1.0f / 512.0f);
+        return s ? -v : v;
+    }
+    u32 u = s | ((e + 120u) << 23) | (m << 20);
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ float fp16_to_f32_dev(u16 h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+__device__ __forceinline__ u16 f32_to_bf16_dev(float v) {
+    u32 u = __float_as_uint(v);
+    u32 lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (u16)(u >> 16);
+}
+
+// Exact 3-op register E2M1 decode (zero local-memory spill, identical to expert.cpp DEC 0!):
+// returns exact e2m1(nibble k of w) * 2^-126. Caller scales X by 2^96 and scale by 2^30 (net 2^0 = 1.0).
+__device__ __forceinline__ float dec_e2m1_s(u32 w, int k) {
+    const u32 v = w << (28 - 4 * k);
+    return __uint_as_float((u32)((int)v >> 6) & 0x81C00000u);
+}
+
+__device__ __forceinline__ float dec_e2m1_plain(u32 w, int k) {
+    return dec_e2m1_s(w, k) * 8.5070591730234615865843651857942e37f; // * 2^126
+}
+
+__device__ __forceinline__ float dot_q6_grp(u32 pk24, float4 xv) {
+    float q0 = (float)((int)(pk24 & 63u) - 32);
+    float q1 = (float)((int)((pk24 >> 6) & 63u) - 32);
+    float q2 = (float)((int)((pk24 >> 12) & 63u) - 32);
+    float q3 = (float)((int)((pk24 >> 18) & 63u) - 32);
+    return fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+}
+
+// Fast NVFP4 mat-vec: 1 thread per 32 cols, 128-bit uint4 coalesced load, 3-op DEC-0 register E2M1 decode,
+// register-preloaded X for B=1 & B=2 (MTP hot path!).
+template <int NBATCH>
+__device__ void mv_nvfp4_core(const u8* __restrict__ W, const u8* __restrict__ S, const float* __restrict__ X,
+                              float* __restrict__ Y, int rows, int cols, int R, float global_scale, int act, float clamp) {
+    extern __shared__ float sm[];
+    const int tid = threadIdx.x;
+    const int nb = cols >> 5;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = blockDim.x >> 5;
+    const int r0 = blockIdx.x * R;
+    const int n_r = (r0 + R <= rows) ? R : (rows - r0);
+    if (n_r <= 0) return;
+
+    const float XSC = 7.9228162514264337593543950336e28f; // 2^96
+    const float GSC = global_scale * 1073741824.0f;       // * 2^30 (2^96 * 2^-126 * 2^30 = 1.0)
+
+    float4 xv[NBATCH <= 2 ? NBATCH : 1][8];
+    if (tid < nb && NBATCH <= 2) {
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) {
+            const float4* xp = (const float4*)(X + (size_t)b * (size_t)cols + tid * 32);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float4 v = xp[k];
+                xv[b][k] = make_float4(v.x * XSC, v.y * XSC, v.z * XSC, v.w * XSC);
+            }
+        }
+    }
+
+    const size_t row_w = (size_t)(cols >> 1);
+    const size_t row_s = (size_t)(cols >> 4);
+
+    for (int ri = 0; ri < n_r; ++ri) {
+        const int r = r0 + ri;
+        float acc[NBATCH];
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) acc[b] = 0.0f;
+        if (tid < nb) {
+            const uint4 w4 = *(const uint4*)(W + (size_t)r * row_w + (size_t)tid * 16u);
+            const u16 s2 = *(const u16*)(S + (size_t)r * row_s + (size_t)tid * 2u);
+            const float sc0 = e4m3_to_f32_dev(s2 & 0xFFu) * GSC;
+            const float sc1 = e4m3_to_f32_dev(s2 >> 8) * GSC;
+            const u32 ws[4] = {w4.x, w4.y, w4.z, w4.w};
+            #pragma unroll
+            for (int b = 0; b < NBATCH; ++b) {
+                float p0 = 0.0f, p1 = 0.0f;
+                const float4* xbp = (NBATCH <= 2) ? nullptr : (const float4*)(X + (size_t)b * (size_t)cols + tid * 32);
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const u32 w = ws[wi];
+                    float4 xa, xb;
+                    if (NBATCH <= 2) {
+                        xa = xv[b][2 * wi];
+                        xb = xv[b][2 * wi + 1];
+                    } else {
+                        float4 ra = xbp[2 * wi], rb = xbp[2 * wi + 1];
+                        xa = make_float4(ra.x * XSC, ra.y * XSC, ra.z * XSC, ra.w * XSC);
+                        xb = make_float4(rb.x * XSC, rb.y * XSC, rb.z * XSC, rb.w * XSC);
+                    }
+                    float t = fmaf(dec_e2m1_s(w, 0), xa.x,
+                              fmaf(dec_e2m1_s(w, 1), xa.y,
+                              fmaf(dec_e2m1_s(w, 2), xa.z,
+                              fmaf(dec_e2m1_s(w, 3), xa.w,
+                              fmaf(dec_e2m1_s(w, 4), xb.x,
+                              fmaf(dec_e2m1_s(w, 5), xb.y,
+                              fmaf(dec_e2m1_s(w, 6), xb.z,
+                                   dec_e2m1_s(w, 7) * xb.w)))))));
+                    if (wi < 2) p0 += t; else p1 += t;
+                }
+                acc[b] = fmaf(p0, sc0, p1 * sc1);
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) {
+            float v = acc[b];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+            if (lane == 0) sm[(b * R + ri) * nwarp + warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < n_r) {
+        const int r = r0 + tid;
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) {
+            float sum = 0.0f;
+            for (int w = 0; w < nwarp; ++w) sum += sm[(b * R + tid) * nwarp + w];
+            if (act) {
+                if (sum <= 0.0f || isnan(sum)) sum = 0.0f;
+                else { float c = clamp * tanhf(sum / clamp); sum = c * c; }
+            }
+            Y[(size_t)b * (size_t)rows + (size_t)r] = sum;
+        }
+    }
+}
+
+template <int NBATCH>
+__device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, const float* __restrict__ X,
+                           float* __restrict__ Y, int rows, int cols, int R, int act, float clamp) {
+    extern __shared__ float sm[];
+    const int tid = threadIdx.x;
+    const int nb = cols >> 5;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = blockDim.x >> 5;
+    const int r0 = blockIdx.x * R;
+    const int n_r = (r0 + R <= rows) ? R : (rows - r0);
+    if (n_r <= 0) return;
+
+    float4 xv[NBATCH <= 2 ? NBATCH : 1][8];
+    if (tid < nb && NBATCH <= 2) {
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) {
+            const float4* xp = (const float4*)(X + (size_t)b * (size_t)cols + tid * 32);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) xv[b][k] = xp[k];
+        }
+    }
+
+    const size_t row_w = (size_t)cols * 3u / 4u;
+    const size_t row_s = (size_t)(cols >> 5);
+
+    for (int ri = 0; ri < n_r; ++ri) {
+        const int r = r0 + ri;
+        float acc[NBATCH];
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) acc[b] = 0.0f;
+        if (tid < nb) {
+            const uint2* wp = (const uint2*)(W + (size_t)r * row_w + (size_t)tid * 24u);
+            uint2 p0 = wp[0], p1 = wp[1], p2 = wp[2];
+            const u32 g[8] = {
+                p0.x & 0xFFFFFFu,
+                (p0.x >> 24) | ((p0.y & 0xFFFFu) << 8),
+                (p0.y >> 16) | ((p1.x & 0xFFu) << 16),
+                p1.x >> 8,
+                p1.y & 0xFFFFFFu,
+                (p1.y >> 24) | ((p2.x & 0xFFFFu) << 8),
+                (p2.x >> 16) | ((p2.y & 0xFFu) << 16),
+                p2.y >> 8
+            };
+            const float sc = fp16_to_f32_dev(S[(size_t)r * row_s + (size_t)tid]);
+            #pragma unroll
+            for (int b = 0; b < NBATCH; ++b) {
+                const float4* xbp = (NBATCH <= 2) ? xv[b] : (const float4*)(X + (size_t)b * (size_t)cols + tid * 32);
+                float t = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) t += dot_q6_grp(g[k], xbp[k]);
+                acc[b] = t * sc;
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) {
+            float v = acc[b];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+            if (lane == 0) sm[(b * R + ri) * nwarp + warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < n_r) {
+        const int r = r0 + tid;
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) {
+            float sum = 0.0f;
+            for (int w = 0; w < nwarp; ++w) sum += sm[(b * R + tid) * nwarp + w];
+            if (act) {
+                if (sum <= 0.0f || isnan(sum)) sum = 0.0f;
+                else { float c = clamp * tanhf(sum / clamp); sum = c * c; }
+            }
+            Y[(size_t)b * (size_t)rows + (size_t)r] = sum;
+        }
+    }
+}
+
+extern "C" {
+
+// Grid: (cols / B_RHT, M), Block: (B_RHT)
+__global__ void rht_rotate_f32(const float* __restrict__ X, int ldx, float* __restrict__ Y, int cols, int b_rht) {
+    __shared__ float sh[128];
+    int tid = threadIdx.x;
+    int blk = blockIdx.x;
+    int row = blockIdx.y;
+    int c = blk * b_rht + tid;
+    sh[tid] = X[(size_t)row * (size_t)ldx + (size_t)c] * rht_sgn_dev(tid);
+    for (int len = 1; len < b_rht; len <<= 1) {
+        __syncthreads();
+        if (tid < (b_rht >> 1)) {
+            int g = tid / len;
+            int off = tid % len;
+            int i0 = g * (len << 1) + off;
+            int i1 = i0 + len;
+            float u = sh[i0], v = sh[i1];
+            sh[i0] = u + v;
+            sh[i1] = u - v;
+        }
+    }
+    __syncthreads();
+    Y[(size_t)row * (size_t)cols + (size_t)c] = sh[tid] * rsqrtf((float)b_rht);
+}
+
+__global__ void mv_nvfp4_b1(const u8* W, const u8* S, const float* X, float* Y, int rows, int cols, int R, float gs, int act, float clamp) { mv_nvfp4_core<1>(W, S, X, Y, rows, cols, R, gs, act, clamp); }
+__global__ void mv_nvfp4_b2(const u8* W, const u8* S, const float* X, float* Y, int rows, int cols, int R, float gs, int act, float clamp) { mv_nvfp4_core<2>(W, S, X, Y, rows, cols, R, gs, act, clamp); }
+__global__ void mv_nvfp4_b3(const u8* W, const u8* S, const float* X, float* Y, int rows, int cols, int R, float gs, int act, float clamp) { mv_nvfp4_core<3>(W, S, X, Y, rows, cols, R, gs, act, clamp); }
+__global__ void mv_nvfp4_b4(const u8* W, const u8* S, const float* X, float* Y, int rows, int cols, int R, float gs, int act, float clamp) { mv_nvfp4_core<4>(W, S, X, Y, rows, cols, R, gs, act, clamp); }
+
+__global__ void mv_q6_b1(const u8* W, const u16* S, const float* X, float* Y, int rows, int cols, int R, int act, float clamp) { mv_q6_core<1>(W, S, X, Y, rows, cols, R, act, clamp); }
+__global__ void mv_q6_b2(const u8* W, const u16* S, const float* X, float* Y, int rows, int cols, int R, int act, float clamp) { mv_q6_core<2>(W, S, X, Y, rows, cols, R, act, clamp); }
+__global__ void mv_q6_b3(const u8* W, const u16* S, const float* X, float* Y, int rows, int cols, int R, int act, float clamp) { mv_q6_core<3>(W, S, X, Y, rows, cols, R, act, clamp); }
+__global__ void mv_q6_b4(const u8* W, const u16* S, const float* X, float* Y, int rows, int cols, int R, int act, float clamp) { mv_q6_core<4>(W, S, X, Y, rows, cols, R, act, clamp); }
+
+// Strip-decode NVFP4 rows [r0..r0+nr) -> BF16 [nr][cols] for Tensor Core prefill GEMM
+__global__ void decode_nvfp4_bf16(const u8* __restrict__ W, const u8* __restrict__ S, u16* __restrict__ dst,
+                                  int r0, int nr, int cols, float global_scale) {
+    int ri = blockIdx.x;
+    int tid = threadIdx.x;
+    int nb = cols >> 5;
+    if (ri >= nr || tid >= nb) return;
+    int r = r0 + ri;
+    const uint4 w4 = *(const uint4*)(W + (size_t)r * (size_t)(cols >> 1) + (size_t)tid * 16u);
+    const u16 s2 = *(const u16*)(S + (size_t)r * (size_t)(cols >> 4) + (size_t)tid * 2u);
+    const float sc0 = e4m3_to_f32_dev(s2 & 0xFFu) * global_scale;
+    const float sc1 = e4m3_to_f32_dev(s2 >> 8) * global_scale;
+    u16* out = dst + (size_t)ri * (size_t)cols + (size_t)tid * 32u;
+    const u32 ws[4] = {w4.x, w4.y, w4.z, w4.w};
+    #pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+        u32 w = ws[wi];
+        float s = (wi < 2) ? sc0 : sc1;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) out[wi * 8 + k] = f32_to_bf16_dev(dec_e2m1_plain(w, k) * s);
+    }
+}
+
+// Strip-decode Q6_RHT64 rows [r0..r0+nr) -> BF16 [nr][cols] for Tensor Core prefill GEMM
+__global__ void decode_q6_bf16(const u8* __restrict__ W, const u16* __restrict__ S, u16* __restrict__ dst,
+                               int r0, int nr, int cols) {
+    int ri = blockIdx.x;
+    int tid = threadIdx.x;
+    int nb = cols >> 5;
+    if (ri >= nr || tid >= nb) return;
+    int r = r0 + ri;
+    const uint2* wp = (const uint2*)(W + (size_t)r * ((size_t)cols * 3u / 4u) + (size_t)tid * 24u);
+    uint2 p0 = wp[0], p1 = wp[1], p2 = wp[2];
+    const u32 g[8] = {
+        p0.x & 0xFFFFFFu,
+        (p0.x >> 24) | ((p0.y & 0xFFFFu) << 8),
+        (p0.y >> 16) | ((p1.x & 0xFFu) << 16),
+        p1.x >> 8,
+        p1.y & 0xFFFFFFu,
+        (p1.y >> 24) | ((p2.x & 0xFFFFu) << 8),
+        (p2.x >> 16) | ((p2.y & 0xFFu) << 16),
+        p2.y >> 8
+    };
+    const float sc = fp16_to_f32_dev(S[(size_t)r * (size_t)nb + (size_t)tid]);
+    u16* out = dst + (size_t)ri * (size_t)cols + (size_t)tid * 32u;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        u32 pk = g[k];
+        out[4 * k + 0] = f32_to_bf16_dev((float)((int)(pk & 63u) - 32) * sc);
+        out[4 * k + 1] = f32_to_bf16_dev((float)((int)((pk >> 6) & 63u) - 32) * sc);
+        out[4 * k + 2] = f32_to_bf16_dev((float)((int)((pk >> 12) & 63u) - 32) * sc);
+        out[4 * k + 3] = f32_to_bf16_dev((float)((int)((pk >> 18) & 63u) - 32) * sc);
+    }
+}
+}
+)CUDA";
+
+struct QuantRhtKernels {
+    Fn rht_rot{}, mv_nvfp4[4]{}, mv_q6[4]{}, dec_nvfp4{}, dec_q6{};
+    dptr x_rot_buf = 0; // fixed 512 KB CUDA-graph-safe buffer for B <= 4 decode!
+};
+static QuantRhtKernels& qr_kernels() {
+    static QuantRhtKernels k = [] {
+        QuantRhtKernels r;
+        Module* m = compile("quant_rht", QUANT_RHT_SRC);
+        r.rht_rot = function(m, "rht_rotate_f32");
+        r.mv_nvfp4[0] = function(m, "mv_nvfp4_b1");
+        r.mv_nvfp4[1] = function(m, "mv_nvfp4_b2");
+        r.mv_nvfp4[2] = function(m, "mv_nvfp4_b3");
+        r.mv_nvfp4[3] = function(m, "mv_nvfp4_b4");
+        r.mv_q6[0] = function(m, "mv_q6_b1");
+        r.mv_q6[1] = function(m, "mv_q6_b2");
+        r.mv_q6[2] = function(m, "mv_q6_b3");
+        r.mv_q6[3] = function(m, "mv_q6_b4");
+        r.dec_nvfp4 = function(m, "decode_nvfp4_bf16");
+        r.dec_q6 = function(m, "decode_q6_bf16");
+        r.x_rot_buf = alloc((size_t)kMaxB * (size_t)kMaxCols * sizeof(f32));
+        return r;
+    }();
+    return k;
+}
 
 // Threads per block for the one-block-per-row kernels (residual, rmsnorm): thread t owns channels t, t+T, ... so the
 // kernel is compiled for PER = ceil(width / T) channels per thread. Start from 1024 threads (or the tuning knob) and
@@ -1459,13 +1840,15 @@ template <class GetFn> KFn norm_geometry(int width, GetFn get, int* T) {
 }
 
 void check_mat(const Mat& W, const char* who) {
-    if (W.kind != MatKind::FP8 && W.kind != MatKind::BF16) die("%s: unknown matrix kind %d", who, (int)W.kind);
+    if (W.kind != MatKind::FP8 && W.kind != MatKind::BF16 && W.kind != MatKind::NVFP4 && W.kind != MatKind::Q6_RHT64)
+        die("%s: unknown matrix kind %d", who, (int)W.kind);
     if (cols_find(W)) die("%s: the %d x %d matrix is column-stored (mat_upload_cols): only ffn() reads it", who, W.rows, W.cols);
     if (W.rows <= 0 || W.cols <= 0) die("%s: bad matrix shape %d x %d", who, W.rows, W.cols);
     if (W.cols % 32 != 0) die("%s: cols = %d is not a multiple of 32 (%s %d x %d)", who, W.cols, kind_name(W.kind), W.rows, W.cols);
     if (W.cols > kMaxCols) die("%s: cols = %d exceeds the limit of %d", who, W.cols, kMaxCols);
     if (!W.w || (W.w & 15)) die("%s: weight pointer 0x%llx is null or not 16-byte aligned", who, W.w);
-    if (W.kind == MatKind::FP8 && !W.s) die("%s: FP8 matrix without scale bytes", who);
+    if ((W.kind == MatKind::FP8 || W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) && !W.s)
+        die("%s: %s matrix without scale bytes", who, kind_name(W.kind));
 }
 
 void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp, const char* who) {
@@ -1475,6 +1858,30 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
     if (x & 15) die("%s: x = 0x%llx is not 16-byte aligned", who, x);
     if (overlaps(x, (size_t)B * W.cols * sizeof(f32), y, (size_t)B * W.rows * sizeof(f32)))
         die("%s: output [0x%llx, +%zu floats) aliases the input [0x%llx, +%zu floats)", who, y, (size_t)B * W.rows, x, (size_t)B * W.cols);
+    if (W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) {
+        QuantRhtKernels& qr = qr_kernels();
+        const int b_rht = (W.kind == MatKind::NVFP4) ? 128 : 64;
+        int cols = W.cols, ldx = W.cols, br = b_rht;
+        void* rargs[] = {&x, &ldx, &qr.x_rot_buf, &cols, &br};
+        launch(qr.rht_rot, (u32)(cols / b_rht), (u32)B, 1, (u32)b_rht, 1, 1, 0, rargs);
+        const int nb = cols / 32;
+        const u32 T = (u32)((nb + 31) / 32 * 32);
+        int R = (B <= 2) ? 8 : 4;
+        if (R > (int)T) R = (int)T;
+        const u32 grid = (u32)((W.rows + R - 1) / R);
+        const u32 shmem = 4u * (u32)B * (u32)R * (T / 32);
+        dptr w = W.w, s = W.s, xr = qr.x_rot_buf;
+        int rows = W.rows, act_i = act ? 1 : 0;
+        if (W.kind == MatKind::NVFP4) {
+            f32 gs = W.global_scale;
+            void* margs[] = {&w, &s, &xr, &y, &rows, &cols, &R, &gs, &act_i, &clamp};
+            launch(qr.mv_nvfp4[B - 1], grid, 1, 1, T, 1, 1, shmem, margs);
+        } else {
+            void* margs[] = {&w, &s, &xr, &y, &rows, &cols, &R, &act_i, &clamp};
+            launch(qr.mv_q6[B - 1], grid, 1, 1, T, 1, 1, shmem, margs);
+        }
+        return;
+    }
     if (g.R < 1 || (g.RU != 1 && g.RU != 2)) die("%s: bad launch geometry R = %d, RU = %d", who, g.R, g.RU);
     int nbt = W.cols / 32, rows = W.rows, ru = g.RU;
     if (g.R % ru) ru = 1;
@@ -1544,7 +1951,8 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
 
 // ------------------------------------------------------------------------------------------------ public API
 Mat mat_upload(const HostMat& h) {
-    if (h.kind != MatKind::FP8 && h.kind != MatKind::BF16) die("mat_upload: unknown matrix kind %d", (int)h.kind);
+    if (h.kind != MatKind::FP8 && h.kind != MatKind::BF16 && h.kind != MatKind::NVFP4 && h.kind != MatKind::Q6_RHT64)
+        die("mat_upload: unknown matrix kind %d", (int)h.kind);
     if (h.rows <= 0 || h.cols <= 0) die("mat_upload: bad shape %d x %d", h.rows, h.cols);
     if (h.cols % 32 != 0) die("mat_upload: cols = %d is not a multiple of 32 (%s %d x %d)", h.cols, kind_name(h.kind), h.rows, h.cols);
     if (h.cols > kMaxCols) die("mat_upload: cols = %d exceeds the limit of %d", h.cols, kMaxCols);
@@ -1558,6 +1966,16 @@ Mat mat_upload(const HostMat& h) {
         const u8* p = h.w.data();
         for (size_t i = 0; i < wb; i++) bad += (p[i] & 0x7F) == 0x7F;
         if (bad) die("mat_upload: FP8 %d x %d contains %zu NaN codes (0x7F / 0xFF)", h.rows, h.cols, bad);
+    } else if (h.kind == MatKind::NVFP4) {
+        if (h.cols % 128 != 0) die("mat_upload: NVFP4 requires cols%%128==0 (got %d)", h.cols);
+        wb = n / 2; sb = n / 16;
+        if (h.w.size() != wb || h.s.size() != sb)
+            die("mat_upload: NVFP4 %d x %d needs %zu weight and %zu scale bytes, got %zu and %zu", h.rows, h.cols, wb, sb, h.w.size(), h.s.size());
+    } else if (h.kind == MatKind::Q6_RHT64) {
+        if (h.cols % 64 != 0) die("mat_upload: Q6_RHT64 requires cols%%64==0 (got %d)", h.cols);
+        wb = n * 3 / 4; sb = (n / 32) * 2;
+        if (h.w.size() != wb || h.s.size() != sb)
+            die("mat_upload: Q6_RHT64 %d x %d needs %zu weight and %zu scale bytes, got %zu and %zu", h.rows, h.cols, wb, sb, h.w.size(), h.s.size());
     } else {
         wb = n * 2; sb = 0;
         if (h.w.size() != wb || !h.s.empty())
@@ -1572,12 +1990,35 @@ Mat mat_upload(const HostMat& h) {
         }
     }
     const size_t wpad = (wb + 63) & ~(size_t)63;
-    m.kind = h.kind; m.rows = h.rows; m.cols = h.cols;
+    m.kind = h.kind; m.rows = h.rows; m.cols = h.cols; m.global_scale = h.global_scale;
     m.w = alloc(wpad + sb + 64);
     m.s = sb ? m.w + wpad : 0;
     upload(m.w, h.w.data(), wb);
     if (sb) upload(m.s, h.s.data(), sb);
     return m;
+}
+
+void rht_rotate_batch(dptr X, int ldx, dptr X_rot, int M, int cols, int block_len) {
+    QuantRhtKernels& qr = qr_kernels();
+    void* args[] = {&X, &ldx, &X_rot, &cols, &block_len};
+    launch(qr.rht_rot, (u32)(cols / block_len), (u32)M, 1, (u32)block_len, 1, 1, 0, args);
+}
+
+void mat_decode_bf16_rows(const Mat& W, int r0, int nr, dptr dst_bf16) {
+    QuantRhtKernels& qr = qr_kernels();
+    dptr w = W.w, s = W.s;
+    int cols = W.cols;
+    const u32 nb = (u32)(cols / 32);
+    if (W.kind == MatKind::NVFP4) {
+        f32 gs = W.global_scale;
+        void* args[] = {&w, &s, &dst_bf16, &r0, &nr, &cols, &gs};
+        launch(qr.dec_nvfp4, (u32)nr, 1, 1, nb, 1, 1, 0, args);
+    } else if (W.kind == MatKind::Q6_RHT64) {
+        void* args[] = {&w, &s, &dst_bf16, &r0, &nr, &cols};
+        launch(qr.dec_q6, (u32)nr, 1, 1, nb, 1, 1, 0, args);
+    } else {
+        die("mat_decode_bf16_rows: unsupported kind %s", kind_name(W.kind));
+    }
 }
 
 void mat_release(Mat& m) {
@@ -1706,7 +2147,11 @@ int  kernel_attr(Fn f, int attr) { return func_attr(f, attr); }
 bool mat_is_p12(const Mat& W) { return p12_find(W, "mat_is_p12") != nullptr; }
 size_t mat_row_bytes(const Mat& W) {
     const P12Info* in = p12_find(W, "mat_row_bytes");
-    return in ? in->rb : (size_t)W.cols * (W.kind == MatKind::FP8 ? 1 : 2);
+    if (in) return in->rb;
+    if (W.kind == MatKind::FP8) return (size_t)W.cols;
+    if (W.kind == MatKind::NVFP4) return (size_t)W.cols / 2;
+    if (W.kind == MatKind::Q6_RHT64) return (size_t)W.cols * 3 / 4;
+    return (size_t)W.cols * 2;
 }
 void run_ahead_mat(const Mat& W, size_t max_bytes) {
     if (W.w) run_ahead(W.w, std::min(max_bytes, (size_t)W.rows * mat_row_bytes(W)));
@@ -1715,6 +2160,8 @@ size_t mat_vram_bytes(const Mat& W) {
     if (const P12Info* in = p12_find(W, "mat_vram_bytes")) return in->wbytes + in->tbytes;
     const size_t n = (size_t)W.rows * W.cols;
     if (W.kind == MatKind::FP8) return ((n + 63) & ~(size_t)63) + n / 32 + 64;
+    if (W.kind == MatKind::NVFP4) return ((n / 2 + 63) & ~(size_t)63) + n / 16 + 64;
+    if (W.kind == MatKind::Q6_RHT64) return ((n * 3 / 4 + 63) & ~(size_t)63) + (n / 32) * 2 + 64;
     return ((2 * n + 63) & ~(size_t)63) + 64;
 }
 P12Host p12_pack(const HostMat& h) {

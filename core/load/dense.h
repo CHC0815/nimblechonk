@@ -23,12 +23,13 @@
 
 namespace nc {
 
-enum class MatKind { BF16, FP8 };
+enum class MatKind { BF16, FP8, NVFP4, Q6_RHT64 };
 struct HostMat {
     MatKind kind = MatKind::BF16;
     int rows = 0, cols = 0;
-    std::vector<u8> w;   // BF16: rows*cols*2 bytes little-endian ; FP8: rows*cols E4M3 bytes
-    std::vector<u8> s;   // FP8 only: rows*(cols/32) E8M0 bytes ; W_eff[r][c] = e4m3(w[r*cols+c]) * 2^(s[r*(cols/32) + c/32] - 127)
+    std::vector<u8> w;   // BF16: R*C*2 ; FP8: R*C ; NVFP4: R*(C/2) E2M1 nibbles ; Q6_RHT64: R*(C*3/4) packed 6-bit
+    std::vector<u8> s;   // FP8: R*(C/32) E8M0 ; NVFP4: R*(C/16) E4M3 ; Q6_RHT64: R*(C/32)*2 FP16
+    f32 global_scale = 1.0f; // NVFP4 tensor global scale
 };
 
 // FP8 iff "<base>.qscale_weight" exists (weight_name = "<base>.weight"). Verifies: weight BF16 [rows, cols]; scale F32
@@ -41,6 +42,10 @@ HostMat make_linear(const u16* w_bf16, const f32* qscale, int rows, int cols, co
 size_t fp8_encode(const u16* w_bf16, const u8* e8m0, size_t rows, int cols, u8* out);
 // Dynamically quantize a BF16 HostMat (cols % 32 == 0) in-place to MXFP8 (E4M3 + per-32-col E8M0 scale, cos ~0.99965).
 void quantize_hostmat_mxfp8(HostMat& m);
+// Dynamically quantize a BF16/FP8 HostMat (cols % 128 == 0) in-place to RHT-128 NVFP4 (4.50 bpw, E2M1 + block-16 E4M3).
+void quantize_hostmat_rht128_nvfp4(HostMat& m);
+// Dynamically quantize a BF16/FP8 HostMat (cols % 64 == 0) in-place to RHT-64 symmetric 6-bit (6.50 bpw, block-32 FP16).
+void quantize_hostmat_rht64_q6(HostMat& m);
 HostMat concat_rows(const std::vector<const HostMat*>&);                 // same kind and cols; rows in the given order
 f32 host_mat_get(const HostMat&, int r, int c);                          // effective fp32 weight (exact)
 

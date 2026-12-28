@@ -287,6 +287,10 @@ struct Prefill::Impl {
             gpu::gemm_ex(gmat(W), X, ldx, Y, ldy, Mr, fl, clamp);
             return;
         }
+        if (W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) {
+            gpu::gemm_range(W, r0, nr, X, ldx, Y, ldy, Mr, fl, clamp);
+            return;
+        }
         Mat v = W;
         if (r0 != 0 || nr != W.rows) {
             if (r0 < 0 || nr < 1 || r0 + nr > W.rows) die("prefill: row view %d+%d of a %d-row matrix", r0, nr, W.rows);

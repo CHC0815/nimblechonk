@@ -64,6 +64,9 @@ struct AttOpts {
     // its scale, a power of two). Bytes per token: attn_bytes_per_token() (Nano: 516 + 132 = 648 instead of 2560).
     // One more launch per dense step (3): the rows are quantised before they are attended.
     bool fp8 = false;
+    // HorizonKV-style Zero-Copy PCIe Host-Mapped FP8 K/V (arr[0] in pinned host-mapped RAM, arr[1] indexer keys in VRAM):
+    // 0 MiB GPU VRAM for K/V up to 1M tokens, bit-identical FP8 values (0.000000 extra KLD), zero expert slab evictions!
+    bool host_kv = false;
     // FP8 quantisation of the indexer QUERY (spec 04 §3.4): each head's query is replaced by its FP8 value (one scale
     // per (token, head)) before scoring. Only changes which idx_topk positions are selected. Independent of `fp8`.
     bool fp8_query = false;
