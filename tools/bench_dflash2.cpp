@@ -22,6 +22,7 @@
 
 #include "windows.h"
 #include "common/base.h"
+#include "config/yaml_config.h"
 #include "kernels/cpu/cpuexp.h"
 #include "kernels/gpu/cuda.h"
 #include "kernels/gpu/dflash2_gpu.h"
@@ -305,7 +306,7 @@ struct BenchCtx {
     int eos_id = 2;
 
     void init(const Args& a, int max_rows, DFlash2Gen* df_preload = nullptr, const DFlash2Config* df_cfg = nullptr) {
-        std::string ckpt_dir = a.str("ckpt", "/home/hamb/models/heretic-mxfp4");
+        std::string ckpt_dir = expand_yaml_string(a.str("ckpt", "~/models/heretic-mxfp4"));
         ck = Checkpoint::open(ckpt_dir);
         tok = Tekken::load(ckpt_dir + "/tekken.json");
         eos_id = tok.eos >= 0 ? tok.eos : 2;
@@ -390,10 +391,10 @@ struct BenchCtx {
         to.warm = true;
         to.promote_stream = true;
         to.max_rows = eng->options().step_rows();
-        to.usage_path = first_existing({"/home/hamb/nimblechonk/data/usage.bin", "/home/hamb/ChonkStream/data/usage.bin"});
-        to.topics_path = first_existing({"/home/hamb/nimblechonk/assets/experts-topics.bin", "/home/hamb/ChonkStream/assets/experts-topics.bin"});
-        to.expfile_path = first_existing({"/home/hamb/nimblechonk/data/experts.ncx", "/home/hamb/ChonkStream/data/experts.ncx"});
-        std::string ef2 = first_existing({"/home/hamb/nimblechonk/data/experts2.ncx", "/home/hamb/ChonkStream/data/experts2.ncx"});
+        to.usage_path = first_existing({"data/usage.bin", "usage.bin"});
+        to.topics_path = first_existing({"assets/experts-topics.bin", "data/experts-topics.bin"});
+        to.expfile_path = first_existing({"data/experts.ncx", "experts.ncx"});
+        std::string ef2 = first_existing({"data/experts2.ncx", "experts2.ncx"});
         if (!ef2.empty() && cpu->fast() && cpu->avx512() && cpu->threads() >= 3) to.expfile2_path = ef2;
         setenv("NC_TOPICS_ANY_IDENT", "1", 0);
         to.verbose = false;
@@ -440,7 +441,7 @@ struct BenchCtx {
 
 int main(int argc, char** argv) {
     Args a = parse_args(argc, argv);
-    const std::string dflash_dir = a.str("dflash", "/home/hamb/models/dflash2-nano");
+    const std::string dflash_dir = expand_yaml_string(a.str("dflash", "~/models/dflash2-nano"));
 
     if (a.has("selftest")) {
         return run_selftest(dflash_dir);
@@ -563,8 +564,8 @@ int main(int argc, char** argv) {
 
     fprintf(stderr,
             "Usage:\n"
-            "  bench_dflash2 --selftest --dflash /home/hamb/models/dflash2-nano\n"
-            "  bench_dflash2 --gpu-selftest --dflash /home/hamb/models/dflash2-nano\n"
+            "  bench_dflash2 --selftest --dflash ~/models/dflash2-nano\n"
+            "  bench_dflash2 --gpu-selftest --dflash ~/models/dflash2-nano\n"
             "  bench_dflash2 --calibrate-taps --ckpt DIR --dflash DIR [--dflash-quant q4|fp8|bf16] [--dflash-k 4] [--tokens 64]\n"
             "  bench_dflash2 --sweep --ckpt DIR --dflash DIR [--dflash-quant q4|fp8|bf16] [--dflash-k 4] [--dflash-block 4]\n"
             "                [--dflash-miss-gate 2.5] [--dflash-tap 0] [--dflash-no-selector] [--tokens 128] [--passes 2]\n");

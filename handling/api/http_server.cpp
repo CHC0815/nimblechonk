@@ -290,7 +290,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     radix.opts.disk_cache_max_gb = cfg.radix.disk_cache_max_gb;
     radix.opts.disk_min_tokens = cfg.radix.disk_min_tokens;
 
-    std::string ckpt_dir = cfg.model.checkpoint;
+    std::string ckpt_dir = expand_yaml_string(cfg.model.checkpoint);
     if (ckpt_dir.empty()) ckpt_dir = env_utf8("NC_CKPT");
     if (ckpt_dir.empty()) die("specify model.checkpoint in YAML or --ckpt DIR (or NC_CKPT)");
 
@@ -382,7 +382,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
 
     // Optional DFlash2 speculative drafter
     if (cfg.dflash2.enabled && !cfg.dflash2.model_dir.empty()) {
-        dflash_cfg.model_dir = cfg.dflash2.model_dir;
+        dflash_cfg.model_dir = expand_yaml_string(cfg.dflash2.model_dir);
         dflash_cfg.quant = gpu::dflash_quant_parse(cfg.dflash2.quant);
         dflash_cfg.verify_k = cfg.dflash2.verify_k;
         dflash_cfg.draft_block = std::max(cfg.dflash2.draft_block, cfg.dflash2.verify_k);

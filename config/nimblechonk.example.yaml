@@ -3,7 +3,7 @@
 # Every setting below can be overridden on the command line (e.g. --ram-gb 16 --port 4002).
 
 model:
-  checkpoint: "/home/hamb/models/heretic-mxfp4"
+  checkpoint: "~/models/heretic-mxfp4"
   name: "mistral-5-nano-heretic-mxfp4"
   effort: "low"              # low | high | max
 
@@ -70,7 +70,7 @@ tiering:
 
 dflash2:
   enabled: false             # Optional DFlash2 multi-token drafter (0.92 ms Q8 draft; toggle via --dflash DIR)
-  model_dir: "/home/hamb/models/dflash2-nano"
+  model_dir: "~/models/dflash2-nano"
   quant: "q4"                # q4 | fp8 | bf16
   verify_k: 4                # 2..8 tokens verified per target pass
   draft_block: 4             # 4 | 8 | 16

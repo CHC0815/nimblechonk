@@ -11,7 +11,7 @@ namespace nc {
 struct NimbleConfig {
     // [model]
     struct {
-        std::string checkpoint = "/home/hamb/models/heretic-mxfp4";
+        std::string checkpoint = "~/models/heretic-mxfp4";
         std::string name = "mistral-5-nano-heretic-mxfp4";
         std::string effort = "low"; // low | high | max
     } model;
@@ -95,7 +95,7 @@ struct NimbleConfig {
     // [dflash2]
     struct {
         bool enabled = false;
-        std::string model_dir = "/home/hamb/models/dflash2-nano";
+        std::string model_dir = "~/models/dflash2-nano";
         std::string quant = "q4";         // q4 | fp8 | bf16
         int verify_k = 4;                 // 2..8 tokens verified per target pass
         int draft_block = 4;              // 4 | 8 | 16

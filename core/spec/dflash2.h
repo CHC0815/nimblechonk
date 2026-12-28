@@ -58,7 +58,7 @@ class CandidateSelector {
 };
 
 struct DFlash2Config {
-    std::string model_dir = "/home/hamb/models/dflash2-nano";
+    std::string model_dir = "models/dflash2-nano";
     gpu::DFlashQuant quant = gpu::DFlashQuant::Q4;
     int draft_block = 4;       // number of tokens fed to DFlash2 [anchor, MASK, ...] (4, 8, or 16)
     int verify_k = 4;          // number of tokens [anchor, d1..d_{k-1}] verified per target step_rows (2..max_rows)
