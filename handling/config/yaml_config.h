@@ -36,7 +36,7 @@ struct NimbleConfig {
     // [core]
     struct {
         bool pack12 = true;               // 12-bit lossless BF16 dense packing
-        bool dense_fp8 = false;           // Quantize BF16 GDP/head dense matrices to MXFP8 E4M3 (~1.55 GB VRAM freed -> +465 VRAM experts)
+        bool dense_fp8 = true;            // Quantize BF16 GDP dense matrices to MXFP8 E4M3 (+1.06 GB VRAM -> +320 hot MXFP4 experts)
         bool fuse_db = true;
         bool head2 = true;                // Two-pass certified output head
         bool draft_head = true;           // Certified 2-bit speculative output head
@@ -54,7 +54,7 @@ struct NimbleConfig {
         int ingest_min_tokens = 150;
         double ingest_keep_ram_gb = 3.0;
         bool gpu_sample = true;
-        bool mtp_spec = false;
+        bool mtp_spec = true;             // Built-in MTP B=2 speculation (200+ tok/s warm decode; auto-disabled if dflash2.enabled)
         int slab_chunk = 32;
         int gpu_experts = -1;             // -1 = auto
         double handover_mb = 256.0;

@@ -21,17 +21,27 @@ Open `http://127.0.0.1:4001/` while `nimblechonk serve` is running for live tele
 
 ## Measured Benchmarks
 
-Hardware: **AMD Ryzen 9 9900X** (12C/24T, Zen 5 AVX-512), **NVIDIA RTX 5070 Ti 16 GB** (`sm_120`, CUDA 13.5), **30 GiB DDR5**, NVMe SSD, Arch Linux (`linux-zen`), model: `NemoChonk-Nano-95B-A7B-Heretic` (full native MXFP4).
+Hardware: **AMD Ryzen 9 9900X** (12C/24T, Zen 5 AVX-512), **NVIDIA RTX 5070 Ti 16 GB** (`sm_120`, CUDA 13.5), **30 GiB DDR5**, NVMe SSD, Arch Linux (`linux-zen`), model: **Mistral 5 Nano 95B-A7B Heretic** (**full native MXFP4** — 51.4 GiB weights, zero 2-bit degradation).
 
-| Benchmark | Measured Result | Notes |
+### Speed & Precision Highlights (Default Fastest Config Out of the Box)
+
+| Configuration / Workload | Expert Precision | Decode Speed | Prefill / Latency | Fast-Memory Footprint |
+|---|---|---:|---:|---|
+| **NimbleChonk Default** (`dense_fp8` + `MTP B=2` + `head2`) — **Math / Reasoning** | **Native MXFP4** (full quality) | **202.2 tok/s** *(193–202)* | **176.9 tok/s** short / **1,804 tok/s** 30K | 2,899 VRAM + 8,148 compact RAM (`77.1%` resident) |
+| **NimbleChonk Default** (`dense_fp8` + `MTP B=2` + `head2`) — **Code (C++20)** | **Native MXFP4** (full quality) | **157.8 tok/s** | **164.5 tok/s** | 67.9–70.6% VRAM hit rate |
+| **NimbleChonk Plain B=1** (`dense_fp8` + `head2`, no speculation) | **Native MXFP4** (full quality) | **161.4 tok/s** | `0.00` SSD misses/tok | 79.0% VRAM hit rate |
+| **NimbleChonk + DFlash2 B=4** (`--dflash`, Q8 `__dp4a` + CUDA Graphs) | **Native MXFP4** (full quality) | **145.3 tok/s** | **0.91 ms/round** draft (`2.11×` vs v0) | `cos=0.999997` GPU/CPU parity |
+| *Earlier Baseline* (BF16 dense + B=1, pre-optimization) | Native MXFP4 | *130.0 – 133.6 tok/s* | — | *2,735 VRAM + 7,683 RAM* |
+| *Standard `mmap` CPU/GPU Offload* (16 GB VRAM, 30 GiB RAM) | 2–3 bit requantized GGUF | *~5 – 35 tok/s* | Heavy page-cache thrash | Noticeable squared-ReLU quality loss |
+
+### Subsystem Benchmarks
+
+| Subsystem | Measured Result | Details |
 |---|---:|---|
-| **Warm Decode — Math/Reasoning** (`dense_fp8` + `MTP B=2` + `head2`) | **193.3 – 202.2 tok/s** | 2,899 VRAM + 8,148 compact RAM slots (`77.1%` of experts in fast memory), all 14,336 experts native MXFP4 |
-| **Warm Decode — Code (C++20 SPSC)** (`dense_fp8` + `MTP B=2` + `head2`) | **157.8 tok/s** | 67.9–70.6% VRAM hits, crisp coherent C++20 output |
-| **Warm Decode — Non-Speculative B=1** (`dense_fp8` + `head2`) | **161.4 tok/s** | 79.0% VRAM hits, `0.00` SSD misses/tok (up from 130 tok/s baseline) |
-| **Warm Decode — DFlash2 B=4** (`--dflash`, Q8 `__dp4a` + CUDA Graphs) | **145.3 tok/s** | **0.91–0.92 ms/round** Q8 draft (`cos=0.999997` GPU/CPU parity, 2.11× faster than original 68.7 tok/s) |
-| **30K Context Prefill** | **1,804 tok/s** | 30.4K tokens ingested in 16.8 s |
-| **Multi-Branch System/Turn Prefix Cache (`radix-rewind` / `msg-continue`)** | **Instant rewind** | Compressed-edge Radix Trie with automatic system+tools `"root"` anchor + Tier 3.5 NVMe `O_DIRECT` spillover |
-| **Linux `io_uring` `O_DIRECT` Storage Engine** | **11.5 – 14.0 GiB/s** | 16/16 `t_linux_uring` + 20/20 `t_radix_kv` GPU KV-compaction tests pass |
+| **30K Context Layer-Major Prefill** | **1,804 tok/s** | 30.4K tokens ingested in 16.8 s via graded `io_uring` ring |
+| **Multi-Branch Radix Trie (`radix-rewind` / `msg-continue`)** | **< 2 ms rewind** | Compressed-edge trie + automatic system+tools `"root"` anchor + Tier 3.5 NVMe `O_DIRECT` spillover |
+| **Linux `io_uring` `O_DIRECT` Storage Engine** | **11.5 – 14.0 GiB/s** | Zero Linux page-cache double-buffering (`16/16` `t_linux_uring` pass) |
+| **DuoAttention Sink+Window KV Compaction (`--kv-window`)** | **Byte-exact D2D** | Preserves all 45 GDP recurrent states while bounding attention KV VRAM (`20/20` `t_radix_kv` pass) |
 
 ---
 
