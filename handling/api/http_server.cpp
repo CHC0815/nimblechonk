@@ -868,7 +868,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 return true;
             }
             server_log("prefill: layer-major ingest returned %d/%d (%s) — falling back to token prefill",
-                       got, n_chunk, is.no_room.empty() ? "unknown reason" : is.no_room.c_str());
+                       got, n_chunk, is.note.empty() ? "unknown reason" : is.note.c_str());
         } else if (n_chunk >= ingest_min && !allow_ingest) {
             server_log("guardrail [RAM OOM]: MemAvailable=%.2f GiB < %.2f GiB critical floor — skipping layer-major ingest, using low-RAM token prefill",
                        mem_avail_gib, ingest_min_avail_gib);
