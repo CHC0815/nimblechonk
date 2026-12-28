@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# install.sh — Single-command native Linux onboarding for NimbleChonk.
-# Usage: ./install.sh [--setup-pi] [--tune] [--fastfiles] [--jobs N]
+# install.sh — Interactive & scriptable native Linux onboarding for NimbleChonk.
+# Usage: ./install.sh [--models 1,2|base,heretic,3bpw|skip] [--active base|heretic|3bpw]
+#                     [--models-dir DIR] [--setup-pi] [--tune] [--fastfiles] [--jobs N]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,25 +9,151 @@ SETUP_PI=0
 RUN_TUNE=0
 BUILD_FASTFILES=0
 BUILD_JOBS=6
+MODELS_ARG=""
+ACTIVE_ARG=""
+MODELS_DIR="${NC_MODELS_DIR:-$HOME/models}"
+
+# Model catalog: key | display_label | hf_repo | dir_name | config_model_name | size_note
+MODEL_KEYS=("base" "heretic" "3bpw")
+MODEL_LABELS=(
+  "Base (MXFP4)"
+  "Abliterated (Heretic, Temporary)"
+  "3bpw (Quantized, Experimental)"
+)
+MODEL_REPOS=(
+  "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic"
+  "spiritbuun/NemoChonk-Nano-95B-A7B-EXL3-KFC-3.27bpw"
+)
+MODEL_DIRS=(
+  "nemochonk-nano-base-mxfp4"
+  "heretic-mxfp4"
+  "nemochonk-nano-3bpw-exl3"
+)
+MODEL_NAMES=(
+  "mistral-5-nano-mxfp4"
+  "mistral-5-nano-heretic-mxfp4"
+  "mistral-5-nano-3bpw-experimental"
+)
+MODEL_NOTES=(
+  "~59 GiB | Official native MXFP4 (Mistral-native safetensors)"
+  "~59 GiB | Subspace-protected abliterated native MXFP4"
+  "~38.3 GiB | EXL3-KFC 3.00 bpw routed MoE (3.27 physical bpw, Med KLD 0.0030; experimental)"
+)
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --setup-pi)  SETUP_PI=1; shift ;;
-    --tune)      RUN_TUNE=1; shift ;;
-    --fastfiles) BUILD_FASTFILES=1; shift ;;
-    --jobs|-j)   BUILD_JOBS="${2:-6}"; shift 2 ;;
+    --models)     MODELS_ARG="${2:-}"; shift 2 ;;
+    --active)     ACTIVE_ARG="${2:-}"; shift 2 ;;
+    --models-dir) MODELS_DIR="${2:-$HOME/models}"; shift 2 ;;
+    --setup-pi)   SETUP_PI=1; shift ;;
+    --tune)       RUN_TUNE=1; shift ;;
+    --fastfiles)  BUILD_FASTFILES=1; shift ;;
+    --jobs|-j)    BUILD_JOBS="${2:-6}"; shift 2 ;;
     -h|--help)
-      echo "Usage: ./install.sh [--setup-pi] [--tune] [--fastfiles] [--jobs N]"
-      echo "  Builds nimblechonk + tools (-j6 safe default), links ~/.local/bin/nimblechonk,"
-      echo "  and initializes ~/.config/nimblechonk/config.yaml if absent."
-      echo "  --setup-pi   Configure Pi coding agent (~/.pi/agent/models.json) for http://127.0.0.1:4001/v1"
-      echo "  --tune       Apply safe Linux low-latency limits, performance governor, and IRQ steering (sudo)"
-      echo "  --fastfiles  Build compact AVX-512 experts2.ncx arena into data/ (requires ~95 GB temp space)"
+      cat <<'EOF'
+Usage: ./install.sh [OPTIONS]
+
+Builds nimblechonk + tools (-j6 safe default), links ~/.local/bin/nimblechonk,
+lets you install one or multiple models, and configures ~/.config/nimblechonk/config.yaml.
+
+Options:
+  --models LIST     Models to download (comma-separated keys or numbers: 1|base, 2|heretic, 3|3bpw, all, or skip)
+  --active MODEL    Set active model in config.yaml (1|base, 2|heretic, 3|3bpw)
+  --models-dir DIR  Directory where models are stored (default: ~/models)
+  --setup-pi        Configure Pi coding agent (~/.pi/agent/models.json) for http://127.0.0.1:4001/v1
+  --tune            Apply safe Linux low-latency limits, performance governor, and IRQ steering (sudo)
+  --fastfiles       Build compact AVX-512 experts2.ncx arena into data/ (requires ~95 GB temp space)
+  --jobs, -j N      Parallel Ninja build jobs (default: 6)
+EOF
       exit 0
       ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
+
+# Expand leading ~ in MODELS_DIR
+MODELS_DIR="${MODELS_DIR/#\~/$HOME}"
+
+key_to_idx() {
+  local tok="${1,,}"
+  case "$tok" in
+    1|base|mxfp4) echo 0 ;;
+    2|heretic|abliterated|ablit) echo 1 ;;
+    3|3bpw|quant|quantized|experimental|exl3) echo 2 ;;
+    *) echo -1 ;;
+  esac
+}
+
+model_installed() {
+  local dir="$MODELS_DIR/${MODEL_DIRS[$1]}"
+  [[ -f "$dir/params.json" ]] && compgen -G "$dir/*.safetensors" >/dev/null 2>&1
+}
+
+download_hf_repo() {
+  local repo="$1"
+  local dest="$2"
+  mkdir -p "$dest"
+  if command -v hf >/dev/null 2>&1; then
+    hf download "$repo" --local-dir "$dest"
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    huggingface-cli download "$repo" --local-dir "$dest"
+  elif python3 -c "import huggingface_hub" >/dev/null 2>&1; then
+    python3 - "$repo" "$dest" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2])
+PY
+  else
+    echo "ERROR: No Hugging Face downloader found (hf, huggingface-cli, or python3 huggingface_hub)." >&2
+    echo "Install with: pip install -U huggingface_hub" >&2
+    return 1
+  fi
+}
+
+update_yaml_active_model() {
+  local cfg_file="$1"
+  local ckpt_path="$2"
+  local model_name="$3"
+  python3 - "$cfg_file" "$ckpt_path" "$model_name" <<'PY'
+import pathlib, re, sys
+
+cfg_path = pathlib.Path(sys.argv[1])
+ckpt_val = sys.argv[2]
+name_val = sys.argv[3]
+lines = cfg_path.read_text().splitlines(keepends=True)
+
+in_model = False
+set_ckpt = False
+set_name = False
+out = []
+for line in lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and not line.startswith(" "):
+        in_model = (stripped == "model:")
+    if in_model:
+        if re.match(r"^\s+checkpoint\s*:", line):
+            out.append(f'  checkpoint: "{ckpt_val}"\n')
+            set_ckpt = True
+            continue
+        if re.match(r"^\s+name\s*:", line):
+            out.append(f'  name: "{name_val}"\n')
+            set_name = True
+            continue
+    out.append(line)
+
+if not set_ckpt or not set_name:
+    # Fallback: prepend model block if missing
+    prefix = ["model:\n"]
+    if not set_ckpt:
+        prefix.append(f'  checkpoint: "{ckpt_val}"\n')
+    if not set_name:
+        prefix.append(f'  name: "{name_val}"\n')
+    out = prefix + out
+
+cfg_path.write_text("".join(out))
+PY
+}
 
 echo "==> Checking prerequisites..."
 for cmd in g++ cmake ninja python3; do
@@ -74,6 +201,123 @@ else
   echo "  [ok] Keeping existing $CFG_FILE"
 fi
 
+# ------------------------------------------------------------------------------
+# Multi-model selection, download & active config setup
+# ------------------------------------------------------------------------------
+SELECTED_INDICES=()
+parse_model_list() {
+  local raw="$1"
+  local cleaned="${raw//,/ }"
+  for tok in $cleaned; do
+    local ltok="${tok,,}"
+    if [[ "$ltok" == "skip" || "$ltok" == "none" ]]; then
+      SELECTED_INDICES=()
+      return 0
+    elif [[ "$ltok" == "a" || "$ltok" == "all" ]]; then
+      SELECTED_INDICES=(0 1 2)
+      return 0
+    fi
+    local idx
+    idx="$(key_to_idx "$ltok")"
+    if [[ "$idx" -lt 0 ]]; then
+      echo "ERROR: unknown model option '$tok' (use 1/base, 2/heretic, 3/3bpw, all, or skip)" >&2
+      exit 1
+    fi
+    local dup=0
+    for s in "${SELECTED_INDICES[@]:-}"; do
+      [[ "$s" == "$idx" ]] && dup=1
+    done
+    [[ "$dup" -eq 0 ]] && SELECTED_INDICES+=("$idx")
+  done
+}
+
+if [[ -n "$MODELS_ARG" ]]; then
+  parse_model_list "$MODELS_ARG"
+elif [[ -t 0 ]]; then
+  echo ""
+  echo "==> Model Selection (install directory: $MODELS_DIR)"
+  for i in 0 1 2; do
+    status_tag=""
+    if model_installed "$i"; then
+      status_tag=" [installed]"
+    fi
+    printf "  [%d] %-34s %s%s\n" "$((i + 1))" "${MODEL_LABELS[$i]}" "${MODEL_NOTES[$i]}" "$status_tag"
+    printf "      Repo: %s\n" "${MODEL_REPOS[$i]}"
+  done
+  echo ""
+  read -r -p "Select one or more models to install (e.g. 1,2 | 'all' | Enter to skip download): " user_sel
+  if [[ -n "${user_sel// /}" ]]; then
+    parse_model_list "$user_sel"
+  fi
+fi
+
+for idx in "${SELECTED_INDICES[@]:-}"; do
+  [[ -z "$idx" ]] && continue
+  dest="$MODELS_DIR/${MODEL_DIRS[$idx]}"
+  echo ""
+  echo "==> Installing [${MODEL_LABELS[$idx]}] -> $dest"
+  if [[ "$idx" -eq 2 ]]; then
+    echo "  [note] 3bpw (Quantized, Experimental) downloads EXL3-KFC (3.00 bpw routed MoE / 3.27 physical bpw)."
+    echo "         Native MXFP4 (Base or Heretic) is recommended for full NimbleChonk speed today;"
+    echo "         EXL3-KFC 3bpw checkpoint support in NimbleChonk is experimental."
+  fi
+  download_hf_repo "${MODEL_REPOS[$idx]}" "$dest"
+  echo "  [ok] Downloaded ${MODEL_LABELS[$idx]} to $dest"
+done
+
+# Collect available/installed models so the user can pick the active model in config.yaml
+AVAILABLE_INDICES=()
+for i in 0 1 2; do
+  if model_installed "$i"; then
+    AVAILABLE_INDICES+=("$i")
+  else
+    for s in "${SELECTED_INDICES[@]:-}"; do
+      if [[ "$s" == "$i" ]]; then
+        AVAILABLE_INDICES+=("$i")
+        break
+      fi
+    done
+  fi
+done
+
+CHOSEN_ACTIVE=-1
+if [[ -n "$ACTIVE_ARG" ]]; then
+  CHOSEN_ACTIVE="$(key_to_idx "$ACTIVE_ARG")"
+  if [[ "$CHOSEN_ACTIVE" -lt 0 ]]; then
+    echo "ERROR: unknown --active model '$ACTIVE_ARG' (use base, heretic, or 3bpw)" >&2
+    exit 1
+  fi
+elif [[ "${#AVAILABLE_INDICES[@]}" -eq 1 && "${#SELECTED_INDICES[@]}" -gt 0 ]]; then
+  CHOSEN_ACTIVE="${AVAILABLE_INDICES[0]}"
+elif [[ "${#AVAILABLE_INDICES[@]}" -gt 0 && -t 0 ]]; then
+  echo ""
+  echo "==> Select active model for $CFG_FILE:"
+  for pos in "${!AVAILABLE_INDICES[@]}"; do
+    i="${AVAILABLE_INDICES[$pos]}"
+    printf "  [%d] %-34s (%s/%s)\n" "$((pos + 1))" "${MODEL_LABELS[$i]}" "$MODELS_DIR" "${MODEL_DIRS[$i]}"
+  done
+  read -r -p "Active model [1-${#AVAILABLE_INDICES[@]}, Enter to keep current config]: " act_sel
+  if [[ -n "${act_sel// /}" ]]; then
+    if [[ "$act_sel" =~ ^[0-9]+$ ]] && (( act_sel >= 1 && act_sel <= ${#AVAILABLE_INDICES[@]} )); then
+      CHOSEN_ACTIVE="${AVAILABLE_INDICES[$((act_sel - 1))]}"
+    else
+      tmp_idx="$(key_to_idx "$act_sel")"
+      if [[ "$tmp_idx" -ge 0 ]]; then
+        CHOSEN_ACTIVE="$tmp_idx"
+      else
+        echo "  [warn] Invalid selection '$act_sel'; keeping existing model in $CFG_FILE"
+      fi
+    fi
+  fi
+fi
+
+if [[ "$CHOSEN_ACTIVE" -ge 0 ]]; then
+  active_dir="$MODELS_DIR/${MODEL_DIRS[$CHOSEN_ACTIVE]}"
+  active_name="${MODEL_NAMES[$CHOSEN_ACTIVE]}"
+  update_yaml_active_model "$CFG_FILE" "$active_dir" "$active_name"
+  echo "  [ok] Active model set in $CFG_FILE: ${MODEL_LABELS[$CHOSEN_ACTIVE]} ($active_dir)"
+fi
+
 if [[ "$RUN_TUNE" -eq 1 ]]; then
   echo "==> Running scripts/tune-linux.sh (sudo)..."
   sudo "$ROOT/scripts/tune-linux.sh"
@@ -92,10 +336,12 @@ if [[ "$SETUP_PI" -eq 1 ]]; then
   PI_DIR="$HOME/.pi/agent"
   PI_MODELS="$PI_DIR/models.json"
   mkdir -p "$PI_DIR"
-  echo "==> Configuring Pi agent provider for NimbleChonk (http://127.0.0.1:4001/v1)..."
-  python3 - "$PI_MODELS" <<'PY'
+  ACTIVE_MODEL_ID=$(python3 -c 'import re,pathlib; m=re.search(r"^\s+name:\s*\"([^\"]+)\"", pathlib.Path("'"$CFG_FILE"'").read_text(), re.M); print(m.group(1) if m else "mistral-5-nano-heretic-mxfp4")')
+  echo "==> Configuring Pi agent provider for NimbleChonk (http://127.0.0.1:4001/v1, model=$ACTIVE_MODEL_ID)..."
+  python3 - "$PI_MODELS" "$ACTIVE_MODEL_ID" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
+model_id = sys.argv[2]
 data = json.loads(p.read_text()) if p.exists() else {}
 providers = data.setdefault("providers", {})
 providers["nimblechonk"] = {
@@ -103,8 +349,8 @@ providers["nimblechonk"] = {
     "api": "openai-completions",
     "apiKey": "local",
     "models": [{
-        "id": "mistral-5-nano-heretic-mxfp4",
-        "name": "Mistral 5 Nano Heretic (NimbleChonk)",
+        "id": model_id,
+        "name": f"Mistral 5 Nano ({model_id})",
         "reasoning": True,
         "input": ["text"],
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},

@@ -1,5 +1,7 @@
 ![NimbleChonk](assets/logos/nimblechonk-logo.png)
 
+> **Only tested and maintained for NVIDIA Blackwell. PRs for support of others is welcome.**
+
 **Fast, lean, Linux-first native C++20/CUDA/AVX-512 inference engine & OpenAI server for full native MXFP4 Mistral 5 Nano 95B-A7B on consumer hardware.**
 
 - **Up to 202.2 tok/s** warm decode (193–202 tok/s math/reasoning, **157.8 tok/s** code, **161.4 tok/s** non-speculative B=1) and **1,804 tok/s** 30K prefill on **RTX 5070 Ti 16 GB + Ryzen 9 9900X + 30 GiB RAM + NVMe** — keeping all 14,336 routed MoE experts in **full native MXFP4** with zero 2-bit degradation.
@@ -78,9 +80,15 @@ nimblechonk/
 git clone https://github.com/hamb1y/nimblechonk.git
 cd nimblechonk
 
-# Build (-j6 safe cap), install ~/.local/bin/nimblechonk, init ~/.config/nimblechonk/config.yaml
-# Optional flags: --setup-pi (configures Pi coding agent), --tune (sudo Linux tuning), --fastfiles (builds experts2.ncx)
+# Interactive onboarding: builds (-j6 safe cap), links ~/.local/bin/nimblechonk,
+# lets you select one or multiple models to install, and sets the active model in config.yaml:
+#   [1] Base (MXFP4)                     — mistralai/NemoChonk-Nano-95B-A7B-Preview
+#   [2] Abliterated (Heretic, Temporary) — synthetic0x/NemoChonk-Nano-95B-A7B-Heretic
+#   [3] 3bpw (Quantized, Experimental)   — spiritbuun/NemoChonk-Nano-95B-A7B-EXL3-KFC-3.27bpw
 ./install.sh --setup-pi
+
+# Or scriptable non-interactive install (e.g. install Base + Heretic, set Heretic active):
+./install.sh --models base,heretic --active heretic --setup-pi
 ```
 
 Inspect effective YAML configuration & start the server on `:4001`:
