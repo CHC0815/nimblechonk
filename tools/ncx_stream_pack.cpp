@@ -327,23 +327,99 @@ int main(int argc, char** argv) {
     }
     fclose(fp);
 
-    // Self-verify with expfile2::File::open + spot_check
-    x2::File check_f;
-    x2::Expect w;
-    w.ident = H.ident_full;
-    w.ident_has_content = true;
-    w.n_ord = n_ord;
-    w.n_experts = n_exp;
-    w.latent = cx::NI;
-    w.hidden = cx::NH;
-    w.raw_record_bytes = cx::RAW_BYTES;
-    w.layout_version = cx::LAYOUT_VERSION;
-    w.layout_probe = probe;
-    std::string why;
-    if (!check_f.open(out_path, w, &why) || !check_f.spot_check(16, (u64)time(nullptr), &why)) {
-        fprintf(stderr, "ncx_stream_pack: self-verification FAILED: %s\n", why.c_str());
+    // Portable POSIX self-verification (avoids O_DIRECT / io_uring issues on container overlayfs)
+    auto pread_exact = [](FILE* f, u64 off, void* dst, size_t n) -> bool {
+        if (fseeko(f, (off_t)off, SEEK_SET) != 0) return false;
+        return read_exact(f, dst, n);
+    };
+    FILE* vfp = fopen(out_path.c_str(), "rb");
+    if (!vfp) {
+        fprintf(stderr, "ncx_stream_pack: self-verification FAILED: cannot reopen %s\n", out_path.c_str());
         return 1;
     }
+    fseeko(vfp, 0, SEEK_END);
+    const u64 fsz = (u64)ftello(vfp);
+    x2::Header vd{};
+    if (!pread_exact(vfp, 0, &vd, sizeof(vd)) ||
+        memcmp(vd.magic, x2::MAGIC, 8) != 0 ||
+        vd.endian != x2::ENDIAN_MARK ||
+        vd.format_version != x2::FORMAT_VERSION ||
+        vd.header_bytes != x2::HEADER_BYTES ||
+        vd.header_hash != x2::header_hash(vd) ||
+        vd.kind != x2::KIND_FULL ||
+        vd.state != x2::STATE_COMPLETE ||
+        vd.layout_version != cx::LAYOUT_VERSION ||
+        vd.layout_probe != probe ||
+        vd.ident_full != H.ident_full ||
+        vd.n_records != n_rec ||
+        vd.file_bytes != fsz) {
+        fprintf(stderr, "ncx_stream_pack: self-verification FAILED: header mismatch\n");
+        fclose(vfp);
+        return 1;
+    }
+    const u64 vtbytes = n_rec * x2::ENTRY_BYTES;
+    std::vector<x2::Entry> vtab((size_t)n_rec);
+    if (!pread_exact(vfp, vd.table_offset, vtab.data(), (size_t)vtbytes) ||
+        xf::xxh64(vtab.data(), (size_t)vtbytes) != vd.table_hash) {
+        fprintf(stderr, "ncx_stream_pack: self-verification FAILED: table checksum mismatch\n");
+        fclose(vfp);
+        return 1;
+    }
+    u64 voff = vd.data_offset, vtot = 0, vcc[x2::MAX_CLASSES] = {};
+    for (size_t i = 0; i < vtab.size(); ++i) {
+        const x2::Entry& e = vtab[i];
+        if (e.state != x2::ENTRY_DONE || e.g != (u32)i || e.check != x2::entry_check(e) ||
+            e.rec_kind != x2::REC_COMPACT || e.reserved || e.offset != voff ||
+            (e.length % 64) || e.length < cx::CODES_OFF + 64 || e.length > cx::MAX_BYTES ||
+            e.size_class >= vd.n_classes || x2::round_sector(e.length) > vd.class_bytes[e.size_class]) {
+            fprintf(stderr, "ncx_stream_pack: self-verification FAILED: invalid entry %zu\n", i);
+            fclose(vfp);
+            return 1;
+        }
+        voff += x2::round_sector(e.length);
+        vtot += e.length;
+        vcc[e.size_class]++;
+    }
+    if (voff != vd.file_bytes || vtot != vd.total_record_bytes) {
+        fprintf(stderr, "ncx_stream_pack: self-verification FAILED: extent mismatch\n");
+        fclose(vfp);
+        return 1;
+    }
+    for (u32 c = 0; c < vd.n_classes; ++c) {
+        if (vcc[c] != vd.class_count[c]) {
+            fprintf(stderr, "ncx_stream_pack: self-verification FAILED: class count mismatch\n");
+            fclose(vfp);
+            return 1;
+        }
+    }
+    std::vector<u8> vbuf((size_t)x2::round_sector(cx::MAX_BYTES));
+    u64 seed = (u64)time(nullptr) * 0x9E3779B97F4A7C15ull + 0x632BE59BD9B4E019ull;
+    if (!seed) seed = 1;
+    for (int k = 0; k < 18; ++k) {
+        u64 g = 0;
+        if (k == 1) g = n_rec - 1;
+        else if (k > 1) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; g = seed % n_rec; }
+        const x2::Entry& e = vtab[(size_t)g];
+        const size_t nb = (size_t)x2::round_sector(e.length);
+        std::string why;
+        if (!pread_exact(vfp, e.offset, vbuf.data(), nb) ||
+            xf::xxh64(vbuf.data(), e.length) != e.hash ||
+            !cx::validate(vbuf.data(), e.length, &why)) {
+            fprintf(stderr, "ncx_stream_pack: self-verification FAILED at record %llu: %s\n",
+                    (unsigned long long)g, why.c_str());
+            fclose(vfp);
+            return 1;
+        }
+        cx::Header ch{};
+        memcpy(&ch, vbuf.data(), sizeof(ch));
+        if (ch.total_bytes != e.length || ch.n_live != e.n_live) {
+            fprintf(stderr, "ncx_stream_pack: self-verification FAILED: cx header mismatch at %llu\n",
+                    (unsigned long long)g);
+            fclose(vfp);
+            return 1;
+        }
+    }
+    fclose(vfp);
     printf("OK: %s | records=%llu | size=%.2f GB | ident=%016llx | verified 18 records\n",
            out_path.c_str(), (unsigned long long)n_rec, (double)cur_off / 1e9,
            (unsigned long long)H.ident_full);

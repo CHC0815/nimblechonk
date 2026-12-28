@@ -201,14 +201,33 @@ struct IoUringEngine {
         started = true;
         int rc = io_uring_queue_init(kQueueDepth, &ring, 0);
         if (rc == 0) {
-            ring_ok = true;
-            std::thread([this] { reaper(); }).detach();
-        } else {
-            ring_ok = false;
-            constexpr int kFallbackThreads = 8;
-            for (int i = 0; i < kFallbackThreads; ++i) {
-                std::thread([this] { fallback_worker(); }).detach();
+            // Probe io_uring_enter with a NOP SQE: containers/seccomp may allow io_uring_setup
+            // while blocking io_uring_enter (EPERM/ENOSYS), which would otherwise hang callers.
+            bool enter_ok = false;
+            struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+            if (sqe) {
+                io_uring_prep_nop(sqe);
+                io_uring_sqe_set_data(sqe, nullptr);
+                int sret = io_uring_submit_and_wait(&ring, 1);
+                if (sret >= 0) {
+                    struct io_uring_cqe* cqe = nullptr;
+                    if (io_uring_peek_cqe(&ring, &cqe) == 0 && cqe) {
+                        enter_ok = (cqe->res == 0);
+                        io_uring_cqe_seen(&ring, cqe);
+                    }
+                }
             }
+            if (enter_ok) {
+                ring_ok = true;
+                std::thread([this] { reaper(); }).detach();
+                return;
+            }
+            io_uring_queue_exit(&ring);
+        }
+        ring_ok = false;
+        constexpr int kFallbackThreads = 8;
+        for (int i = 0; i < kFallbackThreads; ++i) {
+            std::thread([this] { fallback_worker(); }).detach();
         }
     }
 
@@ -222,20 +241,21 @@ struct IoUringEngine {
         io_uring_sqe_set_data(sqe, op);
     }
 
-    static void submit_flush_locked(struct io_uring* r) {
+    static int submit_flush_locked(struct io_uring* r) {
         int sret;
         while ((sret = io_uring_submit(r)) == -EINTR || sret == -EAGAIN || sret == -EBUSY) {
             sched_yield();
         }
+        return sret;
     }
 
     struct io_uring_sqe* get_sqe_locked() {
         struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
         if (sqe) return sqe;
-        submit_flush_locked(&ring);
+        if (submit_flush_locked(&ring) < 0) return nullptr;
         for (int retry = 0; !sqe && retry < 1000; ++retry) {
             sched_yield();
-            submit_flush_locked(&ring);
+            if (submit_flush_locked(&ring) < 0) return nullptr;
             sqe = io_uring_get_sqe(&ring);
         }
         return sqe;
@@ -246,13 +266,13 @@ struct IoUringEngine {
         struct io_uring_sqe* sqe = get_sqe_locked();
         if (!sqe) return false;
         prep_op(sqe, op);
-        submit_flush_locked(&ring);
-        return true;
+        return submit_flush_locked(&ring) >= 0;
     }
 
     void submit_batch(const std::vector<IoOp*>& ops, std::vector<IoOp*>& failed) {
         std::lock_guard<std::mutex> lk(sq_mu);
-        bool queued_any = false;
+        std::vector<IoOp*> queued;
+        queued.reserve(ops.size());
         for (IoOp* op : ops) {
             struct io_uring_sqe* sqe = get_sqe_locked();
             if (!sqe) {
@@ -260,9 +280,11 @@ struct IoUringEngine {
                 continue;
             }
             prep_op(sqe, op);
-            queued_any = true;
+            queued.push_back(op);
         }
-        if (queued_any) submit_flush_locked(&ring);
+        if (!queued.empty() && submit_flush_locked(&ring) < 0) {
+            for (IoOp* op : queued) failed.push_back(op);
+        }
     }
 
     void submit(IoOp* op) {
