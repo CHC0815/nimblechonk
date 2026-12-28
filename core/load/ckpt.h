@@ -70,6 +70,11 @@ struct Checkpoint {
     bool mtp_latent_fp8 = false;   // same for the mtp_ names
     bool any_qscale = false;       // some tensor name ends in "qscale_weight" (else every linear is served in BF16)
 
+    // NimbleChonkXModel (.ncxmodel) bundle: dense.safetensors + pre-compacted AVX-512 experts2.ncx (no duplicate raw expert shards)
+    bool is_ncxmodel = false;
+    u64 ncx_ident_full = 0;
+    std::string ncx_expfile2_path;
+
   private:
     struct Impl;
     std::shared_ptr<Impl> impl;

@@ -1,4 +1,8 @@
 // mtpdraft.cpp - see mtpdraft.h
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 #include "mtpdraft.h"
 
 #include <algorithm>
@@ -7,6 +11,9 @@
 #include <random>
 #include <thread>
 
+#include "expfile/expfile.h"
+#include "expfile/expfile2.h"
+#include "kernels/cpu/compact.h"
 #include "kernels/gpu/gemm.h"
 #include "kernels/gpu/graph.h"
 #include "engine/engine.h"
@@ -99,18 +106,53 @@ MtpDraft::MtpDraft(const Checkpoint& ck, const MtpDraftOptions& o) : ck_(ck), cf
     emb_h_ = (f32*)gpu::alloc_mapped(kEmb * H * sizeof(f32), &emb_d_);
     // the experts
     auto id = [&](int i) { return c.n_experts == kMtpSetSize ? (int)kMtpSet[i] : i; };
+    expfile2::File mtp_xf2;
+    std::vector<ExpertLoc> loc;
+    if (opt_.experts > 0) {
+        if (ck.is_ncxmodel) {
+            expfile2::Expect w;
+            w.ident = ck.ncx_ident_full;
+            w.ident_has_content = true;
+            w.n_ord = (u32)(c.n_moe + 1);
+            w.n_experts = (u32)c.n_experts;
+            w.latent = (u32)c.latent;
+            w.hidden = (u32)c.exp_hidden;
+            w.raw_record_bytes = expert_bytes(c);
+            w.layout_version = cx::LAYOUT_VERSION;
+            w.layout_probe = expfile2::compact_probe();
+            std::string why;
+            if (!mtp_xf2.open(ck.ncx_expfile2_path, w, &why))
+                die("MtpDraft: cannot open .ncxmodel experts2 %s: %s", ck.ncx_expfile2_path.c_str(), why.c_str());
+        } else {
+            loc = expert_locs(ck, c.n_moe);
+        }
+    }
+    auto read_mtp_expert = [&](int e, u8* dst) {
+        if (ck.is_ncxmodel) {
+            const int g = c.n_moe * c.n_experts + e;
+            const u32 rbytes = mtp_xf2.read_bytes(g);
+            u8* tmp = (u8*)VirtualAlloc(nullptr, rbytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!tmp) die("MtpDraft: out of memory (%u bytes)", rbytes);
+            u32 got = 0;
+            const bool ok = expfile::read_at(mtp_xf2.handle(), mtp_xf2.offset(g), tmp, rbytes, &got) && got >= mtp_xf2.entry(g).length;
+            if (!ok) { VirtualFree(tmp, 0, MEM_RELEASE); die("MtpDraft: .ncxmodel read of MTP expert %d failed", e); }
+            cx::to_canonical(tmp, dst);
+            VirtualFree(tmp, 0, MEM_RELEASE);
+        } else {
+            const ExpertLoc& l = loc[(size_t)e];
+            ck.read_bytes(l.shard, l.offset, expert_bytes(c), dst);
+        }
+    };
     if (opt_.experts > 0 && opt_.bits == 2) {
         dx_ = gpu::dx_create(c.latent, c.exp_hidden, opt_.experts, c.top_k, c.top_k, 1);
         k_ = gpu::mtp_kernels(c.dim, c.n_experts, c.top_k, c.latent, c.top_k, 1, c.bias_in_score_space, c.routed_scale, c.norm_eps);
-        const std::vector<ExpertLoc> loc = expert_locs(ck, c.n_moe);
         std::vector<u64> rec((size_t)c.n_experts, 0);
         const int nt = std::max(1, std::min(8, (int)std::thread::hardware_concurrency() / 2)), batch = 4 * nt;
         std::vector<u8> in((size_t)batch * expert_bytes(c)), out((size_t)batch * dx_.rec);
         for (int a = 0; a < opt_.experts; a += batch) {
             const int n = std::min(batch, opt_.experts - a);
             for (int i = 0; i < n; i++) {
-                const ExpertLoc& l = loc[(size_t)id(a + i)];
-                ck.read_bytes(l.shard, l.offset, expert_bytes(c), in.data() + (size_t)i * expert_bytes(c));
+                read_mtp_expert(id(a + i), in.data() + (size_t)i * expert_bytes(c));
                 rec[(size_t)id(a + i)] = dx_.at(a + i);
             }
             std::vector<std::thread> th;
@@ -131,12 +173,11 @@ MtpDraft::MtpDraft(const Checkpoint& ck, const MtpDraftOptions& o) : ck_(ck), cf
         const gpu::SlabPairs pl = gpu::slab_pairs(slab_);
         list_ = pl.list;
         k_ = gpu::mtp_kernels(c.dim, c.n_experts, c.top_k, c.latent, pl.maxp, gpu::EXPERT_MAX_B, c.bias_in_score_space, c.routed_scale, c.norm_eps);
-        const std::vector<ExpertLoc> loc = expert_locs(ck, c.n_moe);
         std::vector<u8> buf(expert_bytes(c));
         std::vector<u64> rec((size_t)c.n_experts, 0);
         for (int i = 0; i < opt_.experts; i++) {
             const int e = id(i);
-            ck.read_bytes(loc[(size_t)e].shard, loc[(size_t)e].offset, buf.size(), buf.data());
+            read_mtp_expert(e, buf.data());
             gpu::slab_upload(slab_, i, buf.data());
             rec[(size_t)e] = gpu::slab_slot_ptr(slab_, i);
         }

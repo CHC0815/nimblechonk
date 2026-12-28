@@ -180,7 +180,14 @@ size_t ExpertReader::pinned_bytes() const { return m_->bufs.size() * (m_->buf_by
 
 const std::vector<ExpertLoc>& ExpertReader::locs(int moe_ord) {
     auto it = m_->loc_cache.find(moe_ord);
-    if (it == m_->loc_cache.end()) it = m_->loc_cache.emplace(moe_ord, expert_locs(m_->ck, moe_ord)).first;
+    if (it == m_->loc_cache.end()) {
+        if (m_->ck.is_ncxmodel) {
+            std::vector<ExpertLoc> dummy((size_t)m_->ck.cfg.n_experts);
+            it = m_->loc_cache.emplace(moe_ord, std::move(dummy)).first;
+        } else {
+            it = m_->loc_cache.emplace(moe_ord, expert_locs(m_->ck, moe_ord)).first;
+        }
+    }
     return it->second;
 }
 

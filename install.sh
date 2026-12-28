@@ -20,6 +20,17 @@ MODEL_LABELS=(
   "Abliterated (Heretic, Temporary)"
   "3bpw (Quantized, Experimental)"
 )
+# Primary pre-packed .ncxmodel HF repos (auto-used once published; falls back to upstream safetensors if empty)
+MODEL_NCX_REPOS=(
+  "Hamb1y/NemoChonk-Nano-95B-A7B-Base-NCX"
+  "Hamb1y/NemoChonk-Nano-95B-A7B-Heretic-NCX"
+  ""
+)
+MODEL_NCX_DIRS=(
+  "nemochonk-nano-base-mxfp4.ncxmodel"
+  "heretic-mxfp4.ncxmodel"
+  ""
+)
 MODEL_REPOS=(
   "mistralai/NemoChonk-Nano-95B-A7B-Preview"
   "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic"
@@ -85,9 +96,34 @@ key_to_idx() {
   esac
 }
 
+ncx_repo_ready() {
+  local repo="${MODEL_NCX_REPOS[$1]}"
+  [[ -z "$repo" ]] && return 1
+  python3 - "$repo" <<'PY' >/dev/null 2>&1
+import json, sys, urllib.request
+url = f"https://huggingface.co/api/models/{sys.argv[1]}"
+with urllib.request.urlopen(url, timeout=5) as r:
+    files = {s.get("rfilename", "") for s in json.loads(r.read().decode()).get("siblings", [])}
+sys.exit(0 if ("manifest.ncxmodel" in files and "experts2.ncx" in files) else 1)
+PY
+}
+
+model_installed_dir() {
+  local ncx_d="${MODEL_NCX_DIRS[$1]}"
+  if [[ -n "$ncx_d" && -f "$MODELS_DIR/$ncx_d/manifest.ncxmodel" && -f "$MODELS_DIR/$ncx_d/experts2.ncx" ]]; then
+    echo "$MODELS_DIR/$ncx_d"
+    return 0
+  fi
+  local raw_d="$MODELS_DIR/${MODEL_DIRS[$1]}"
+  if [[ -f "$raw_d/params.json" ]] && compgen -G "$raw_d/*.safetensors" >/dev/null 2>&1; then
+    echo "$raw_d"
+    return 0
+  fi
+  return 1
+}
+
 model_installed() {
-  local dir="$MODELS_DIR/${MODEL_DIRS[$1]}"
-  [[ -f "$dir/params.json" ]] && compgen -G "$dir/*.safetensors" >/dev/null 2>&1
+  model_installed_dir "$1" >/dev/null 2>&1
 }
 
 download_hf_repo() {
@@ -253,15 +289,23 @@ fi
 
 for idx in "${SELECTED_INDICES[@]:-}"; do
   [[ -z "$idx" ]] && continue
-  dest="$MODELS_DIR/${MODEL_DIRS[$idx]}"
-  echo ""
-  echo "==> Installing [${MODEL_LABELS[$idx]}] -> $dest"
+  if ncx_repo_ready "$idx"; then
+    repo_use="${MODEL_NCX_REPOS[$idx]}"
+    dest="$MODELS_DIR/${MODEL_NCX_DIRS[$idx]}"
+    echo ""
+    echo "==> Installing [${MODEL_LABELS[$idx]}] (.ncxmodel pre-packed) -> $dest"
+  else
+    repo_use="${MODEL_REPOS[$idx]}"
+    dest="$MODELS_DIR/${MODEL_DIRS[$idx]}"
+    echo ""
+    echo "==> Installing [${MODEL_LABELS[$idx]}] -> $dest"
+  fi
   if [[ "$idx" -eq 2 ]]; then
     echo "  [note] 3bpw (Quantized, Experimental) downloads EXL3-KFC (3.00 bpw routed MoE / 3.27 physical bpw)."
     echo "         Native MXFP4 (Base or Heretic) is recommended for full NimbleChonk speed today;"
     echo "         EXL3-KFC 3bpw checkpoint support in NimbleChonk is experimental."
   fi
-  download_hf_repo "${MODEL_REPOS[$idx]}" "$dest"
+  download_hf_repo "$repo_use" "$dest"
   echo "  [ok] Downloaded ${MODEL_LABELS[$idx]} to $dest"
 done
 
@@ -312,7 +356,13 @@ elif [[ "${#AVAILABLE_INDICES[@]}" -gt 0 && -t 0 ]]; then
 fi
 
 if [[ "$CHOSEN_ACTIVE" -ge 0 ]]; then
-  active_dir="$MODELS_DIR/${MODEL_DIRS[$CHOSEN_ACTIVE]}"
+  if active_dir="$(model_installed_dir "$CHOSEN_ACTIVE")"; then
+    :
+  elif [[ -n "${MODEL_NCX_DIRS[$CHOSEN_ACTIVE]}" ]] && ncx_repo_ready "$CHOSEN_ACTIVE"; then
+    active_dir="$MODELS_DIR/${MODEL_NCX_DIRS[$CHOSEN_ACTIVE]}"
+  else
+    active_dir="$MODELS_DIR/${MODEL_DIRS[$CHOSEN_ACTIVE]}"
+  fi
   active_name="${MODEL_NAMES[$CHOSEN_ACTIVE]}"
   update_yaml_active_model "$CFG_FILE" "$active_dir" "$active_name"
   echo "  [ok] Active model set in $CFG_FILE: ${MODEL_LABELS[$CHOSEN_ACTIVE]} ($active_dir)"

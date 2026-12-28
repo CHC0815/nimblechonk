@@ -423,10 +423,16 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eng->load_pass_kernels(io.gemm_order);
     eo.vram_slots = eng->slab_slots();
 
-    // Route map
+    // Route map (prefer .ncxmodel bundled experts-guess.bin if present)
     if (eo.warm_guess > 0 && cfg.tiering.warm) {
         std::string rm = cfg.tiering.route_map;
-        std::string f = (rm == "off") ? "" : (rm == "auto" ? find_data_file(exe_dir, root_dir, "experts-guess.bin") : resolve_path(root_dir, rm));
+        std::string f;
+        if (rm == "auto") {
+            if (file_exists(ck.dir() + "/experts-guess.bin")) f = ck.dir() + "/experts-guess.bin";
+            else f = find_data_file(exe_dir, root_dir, "experts-guess.bin");
+        } else if (rm != "off") {
+            f = resolve_path(root_dir, rm);
+        }
         std::string why;
         if (!f.empty() && !eng->load_route_map(f, &why)) {
             server_log("warning: route map %s ignored: %s", f.c_str(), why.c_str());
@@ -484,22 +490,34 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     to.verbose = eo.verbose;
 
     if (cfg.tiering.topics != "off") {
-        to.topics_path = (cfg.tiering.topics == "auto")
-                             ? find_data_file(exe_dir, root_dir, "experts-topics.bin")
-                             : resolve_path(root_dir, cfg.tiering.topics);
+        if (cfg.tiering.topics == "auto") {
+            to.topics_path = file_exists(ck.dir() + "/experts-topics.bin")
+                                 ? (ck.dir() + "/experts-topics.bin")
+                                 : find_data_file(exe_dir, root_dir, "experts-topics.bin");
+        } else {
+            to.topics_path = resolve_path(root_dir, cfg.tiering.topics);
+        }
         if (cfg.tiering.topics_any_ident) setenv("NC_TOPICS_ANY_IDENT", "1", 0);
     }
-    if (cfg.tiering.expfile != "off") {
-        to.expfile_path = (cfg.tiering.expfile == "auto" || cfg.tiering.expfile == "v1")
-                              ? find_data_file(exe_dir, root_dir, "experts.ncx")
-                              : resolve_path(root_dir, cfg.tiering.expfile);
-    }
-    if (cfg.tiering.expfile2 != "off") {
-        std::string p2 = (cfg.tiering.expfile2 == "auto")
-                             ? find_data_file(exe_dir, root_dir, "experts2.ncx")
-                             : resolve_path(root_dir, cfg.tiering.expfile2);
-        if (!p2.empty() && cpu->fast() && cpu->avx512() && cpu->threads() >= 3) {
-            to.expfile2_path = p2;
+    if (ck.is_ncxmodel) {
+        to.expfile_path.clear();
+        to.expfile2_path = ck.ncx_expfile2_path;
+        if (eo.verbose) {
+            server_log("ncxmodel: using self-contained NimbleChonkXModel bundle (%s)", ck.dir().c_str());
+        }
+    } else {
+        if (cfg.tiering.expfile != "off") {
+            to.expfile_path = (cfg.tiering.expfile == "auto" || cfg.tiering.expfile == "v1")
+                                  ? find_data_file(exe_dir, root_dir, "experts.ncx")
+                                  : resolve_path(root_dir, cfg.tiering.expfile);
+        }
+        if (cfg.tiering.expfile2 != "off") {
+            std::string p2 = (cfg.tiering.expfile2 == "auto")
+                                 ? find_data_file(exe_dir, root_dir, "experts2.ncx")
+                                 : resolve_path(root_dir, cfg.tiering.expfile2);
+            if (!p2.empty() && cpu->fast() && cpu->avx512() && cpu->threads() >= 3) {
+                to.expfile2_path = p2;
+            }
         }
     }
 

@@ -100,9 +100,23 @@ nimblechonk config
 nimblechonk serve
 ```
 
-### Build Compact AVX-512 Expert Arena (`experts2.ncx`)
+### NimbleChonkXModel (`.ncxmodel`) — Pre-Packed Zero-Build Format
 
-Recommended for maximum throughput (fits ~5% more experts in RAM and accelerates Zen 5 AVX-512 decoding):
+Instead of downloading 59 GiB of raw safetensors and spending ~155 GiB peak disk building `experts2.ncx` locally, NimbleChonk supports self-contained **`.ncxmodel`** bundles (`dense.safetensors` ~9.7 GiB + pre-compacted AVX-512 `experts2.ncx` ~44 GiB + `manifest.ncxmodel` + routing assets = **54 GiB total**, ready to run immediately at 202 tok/s):
+
+- **Convert an existing local checkpoint:**
+  ```bash
+  python3 tools/ncx_pack.py --local-dir ~/models/heretic-mxfp4 \
+    --existing-experts2 data/experts2.ncx --move-experts2 \
+    --out ~/models/heretic-mxfp4.ncxmodel --name mistral-5-nano-heretic-mxfp4
+  ```
+- **Build & publish `.ncxmodel` directly to Hugging Face on free Google Colab CPU (zero local disk/bandwidth):**
+  - **Base (MXFP4) → `Hamb1y/NemoChonk-Nano-95B-A7B-Base-NCX`:** [Open in Google Colab](https://colab.research.google.com/github/hamb1y/nimblechonk/blob/main/colab/pack_base_mxfp4_ncxmodel.ipynb)
+  - **Abliterated (Heretic, Temporary) → `Hamb1y/NemoChonk-Nano-95B-A7B-Heretic-NCX`:** [Open in Google Colab](https://colab.research.google.com/github/hamb1y/nimblechonk/blob/main/colab/pack_heretic_mxfp4_ncxmodel.ipynb)
+
+### Build Compact AVX-512 Expert Arena (`experts2.ncx`) Manually
+
+If using a raw safetensors checkpoint instead of `.ncxmodel`:
 
 ```bash
 ./install.sh --fastfiles

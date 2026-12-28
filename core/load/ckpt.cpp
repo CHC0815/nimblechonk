@@ -326,6 +326,26 @@ Checkpoint Checkpoint::open(const std::string& dir_in, const std::string& params
         for (const TensorInfo& t : im.tensors)
             if (ends_with(t.name, "qscale_weight")) { ck.any_qscale = true; break; }
     }
+
+    // ---- NimbleChonkXModel (.ncxmodel) manifest detection
+    {
+        const std::string mpath = im.dir + "/manifest.ncxmodel";
+        std::vector<char> mbuf;
+        if (read_file(mpath, mbuf)) {
+            Json mf = Json::parse(mbuf.data(), mbuf.size());
+            if (!mf.is_object()) die("checkpoint: %s is not a JSON object", mpath.c_str());
+            std::string ef2_name = mf.string_or("experts2", "experts2.ncx");
+            std::string ef2_path = im.dir + "/" + ef2_name;
+            if (!file_exists(ef2_path))
+                die("checkpoint: .ncxmodel manifest %s requires %s, which does not exist", mpath.c_str(), ef2_path.c_str());
+            ck.is_ncxmodel = true;
+            ck.ncx_expfile2_path = ef2_path;
+            std::string id_hex = mf.string_or("ident_full", "");
+            if (!id_hex.empty()) {
+                ck.ncx_ident_full = (u64)std::strtoull(id_hex.c_str(), nullptr, 16);
+            }
+        }
+    }
     return ck;
 }
 

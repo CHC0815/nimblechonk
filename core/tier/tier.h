@@ -826,6 +826,7 @@ class Tiers {
     // file is in use now (no read has failed since); its one-line status ("" when no compact file was given)
     bool compact_arena() const;
     bool expfile2_active() const;
+    bool ncx_only() const;
     std::string expfile2_status() const;
 
   private:

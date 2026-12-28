@@ -348,7 +348,10 @@ class TierProvider : public ExpertProvider {
         if (g < 0 || g >= t_.n_managed()) return -1;
         return t_.tier_of(g) == Tiers::VRAM ? t_.slot_of(g) : -1;
     }
-    bool ingest_host(int moe_ord, int e) const override { return t_.ram_resident(moe_ord * t_.experts_per_ordinal() + e); }
+    bool ingest_host(int moe_ord, int e) const override {
+        const int g = moe_ord * t_.experts_per_ordinal() + e;
+        return t_.ncx_only() || t_.ram_resident(g);
+    }
     void ingest_host_fill(int moe_ord, int e, u8* dst) const override { t_.ram_canonical(moe_ord * t_.experts_per_ordinal() + e, dst); }
     bool ingest_retain_wanted(int moe_ord, int e) const override { return t_.retain_wanted(moe_ord * t_.experts_per_ordinal() + e); }
     void ingest_retain(int moe_ord, int e, const u8* record) override { t_.retain(moe_ord * t_.experts_per_ordinal() + e, record); }

@@ -360,6 +360,7 @@ struct Tiers::Impl {
     // ---- compact arena (tier.h "COMPACT ARENA")
     expfile2::File xf2;                  // open and bound to the completion port when in use
     bool cx = false;                     // the arena holds compact records (decided at construction)
+    bool ncx_only = false;               // NimbleChonkXModel (.ncxmodel): experts live exclusively in xf2 (no raw expert shards)
     std::atomic<bool> xf2_dead{false};   // a compact-file read failed: later requests read the version-1 file or the shards
     std::atomic<u64> xf2_issued{0};      // compact-file reads started (tests: debug_xf2_fail_at)
     std::atomic<u64> a_xf2_fallbacks{0}, a_xf2_checked{0}, a_cx_encodes{0}, a_cx_expands{0};
@@ -682,7 +683,8 @@ struct Tiers::Impl {
             else q->bad = q->xf ? 0 : cpu.to_record(q->stage + q->skew, ram_ptr(q->slot), q->nt);   // file: already a record
         } else if (q->kind == K_FILL) {                 // refill_vram: canonical bytes -> the promotion's pinned buffer
             Promo* j = (Promo*)q->promo;
-            j->up = j->bufA + q->skew;                  // read in place: the checkpoint's own bytes
+            if (q->x2) { compact_to_canonical(q->stage, j->bufA); j->up = j->bufA; }
+            else j->up = j->bufA + q->skew;             // read in place: the checkpoint's own bytes
             j->done.store(1, std::memory_order_release);
         } else if (q->kind == K_RAW) {
             if (q->x2) { compact_to_canonical(q->stage, q->cbuf); q->canon = q->cbuf; }
@@ -776,8 +778,8 @@ struct Tiers::Impl {
         q->canon = nullptr;
         q->alone = false;
         q->x2 = false;
-        const bool x2_first = want_xf && kind == K_RAM && cx && xf2_active();
-        const bool x2_later = want_xf && kind == K_RAW && !xf_active() && xf2_active();
+        const bool x2_first = (want_xf || ncx_only) && kind == K_RAM && cx && xf2_active();
+        const bool x2_later = (want_xf || ncx_only) && (kind == K_RAW || kind == K_FILL) && (!xf_active() || ncx_only) && xf2_active();
         if (x2_first || x2_later) {
             set_x2_source(q);
             if (!in_load) st.xf2_reads++;
@@ -785,6 +787,7 @@ struct Tiers::Impl {
             set_v1_source(q);                                       // raw arena: a record lands in its slot, no conversion
             if (!in_load) st.xf_reads++;
         } else {
+            if (ncx_only) die("tier: internal error: raw shard read requested on .ncxmodel (kind=%d, g=%d)", kind, g);
             if (kind == K_XRAW) die("tier: internal error: a file read without the expert file");
             set_shard_source(q);
         }
@@ -1640,27 +1643,33 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     for (int s = I.n_vram - 1; s >= 0; s--) I.vram_free.push_back(s);
 
     // ---- expert locations + checkpoint identity
-    I.loc.reserve((size_t)I.n);
-    u64 id = 0xCBF29CE484222325ull;
-    id = fnv(id, (u64)ck.n_shards());
-    for (int s = 0; s < ck.n_shards(); s++) id = fnv(id, ck.shard_size(s));
-    id = fnv(id, (u64)c.n_experts); id = fnv(id, (u64)c.latent); id = fnv(id, (u64)c.exp_hidden); id = fnv(id, (u64)I.n_ord_all);
-    for (int o = 0; o < I.n_ord; o++) {
-        std::vector<ExpertLoc> l = expert_locs(ck, o);
-        if ((int)l.size() != I.n_exp) die("Tiers: expert_locs returned %zu entries, expected %d", l.size(), I.n_exp);
-        for (const ExpertLoc& x : l) {
-            if (x.shard < 0 || x.shard >= ck.n_shards() || x.offset + I.rec > ck.shard_size(x.shard))
-                die("Tiers: expert byte range outside its shard (shard %d, offset %llu)", x.shard, (unsigned long long)x.offset);
-            if (o == 0) { id = fnv(id, (u64)x.shard); id = fnv(id, x.offset); }
-            I.loc.push_back(x);
+    I.ncx_only = ck.is_ncxmodel;
+    if (I.ncx_only) {
+        I.ident = ck.ncx_ident_full;
+        I.content_done = (I.ident != 0);
+    } else {
+        I.loc.reserve((size_t)I.n);
+        u64 id = 0xCBF29CE484222325ull;
+        id = fnv(id, (u64)ck.n_shards());
+        for (int s = 0; s < ck.n_shards(); s++) id = fnv(id, ck.shard_size(s));
+        id = fnv(id, (u64)c.n_experts); id = fnv(id, (u64)c.latent); id = fnv(id, (u64)c.exp_hidden); id = fnv(id, (u64)I.n_ord_all);
+        for (int o = 0; o < I.n_ord; o++) {
+            std::vector<ExpertLoc> l = expert_locs(ck, o);
+            if ((int)l.size() != I.n_exp) die("Tiers: expert_locs returned %zu entries, expected %d", l.size(), I.n_exp);
+            for (const ExpertLoc& x : l) {
+                if (x.shard < 0 || x.shard >= ck.n_shards() || x.offset + I.rec > ck.shard_size(x.shard))
+                    die("Tiers: expert byte range outside its shard (shard %d, offset %llu)", x.shard, (unsigned long long)x.offset);
+                if (o == 0) { id = fnv(id, (u64)x.shard); id = fnv(id, x.offset); }
+                I.loc.push_back(x);
+            }
         }
+        I.ident = id;
     }
-    I.ident = id;
 
     // ---- the expert-record file (docs/EXPFILE.md). Opened before the arena: with the file the arena stride is the
     // record rounded up to a sector, so that a record is read straight into its slot (Nano: 3,342,336 = 816 sectors, the
     // same stride as without). Never fatal: any refusal leaves the file closed and the shards are read as before.
-    if (!opt.expfile_path.empty()) {
+    if (!opt.expfile_path.empty() && !I.ncx_only) {
         I.xf_path = opt.expfile_path;
         std::string why;
         Timer xt;
@@ -1698,8 +1707,9 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     }
     // ---- the compact file (tier.h "COMPACT ARENA"): opened before the arena, whose stride it decides. Never fatal: any
     // refusal leaves the arena raw, i.e. the engine exactly as without it.
-    if (!opt.expfile2_path.empty()) {
-        I.xf2_path = opt.expfile2_path;
+    const std::string eff_xf2_path = !opt.expfile2_path.empty() ? opt.expfile2_path : (I.ncx_only ? ck.ncx_expfile2_path : std::string());
+    if (!eff_xf2_path.empty()) {
+        I.xf2_path = eff_xf2_path;
         std::string why;
         Timer xt;
         size_t slot2 = 0;
@@ -1708,7 +1718,7 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
         else if (I.rec != cx::RAW_BYTES) why = "the checkpoint's expert records are not of the compact layout's size";
         else if (opt.expfile2_spot < 0 || opt.expfile2_spot > 1000) die("Tiers: expfile2_spot = %d out of range [0, 1000]", opt.expfile2_spot);
         else {
-            if (!I.content_done) {                               // the identity WITH its content part, as for the version-1 file
+            if (!I.content_done && !I.ncx_only) {                // the identity WITH its content part, as for the version-1 file
                 const expfile::Identity xi = expfile::checkpoint_identity(ck);
                 if (xi.layout != I.ident) why = "internal: the identity replica of expfile.cpp differs from the tier manager's";
                 else { I.ident = xi.full; I.content_done = true; }
@@ -1725,7 +1735,11 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
                 w.layout_version = cx::LAYOUT_VERSION;
                 w.layout_probe = expfile2::compact_probe();
                 const u64 seed = opt.expfile_spot_seed ? opt.expfile_spot_seed : (u64)qpc();
-                if (I.xf2.open(opt.expfile2_path, w, &why)) {
+                if (I.xf2.open(eff_xf2_path, w, &why)) {
+                    if (I.ncx_only && I.ident == 0) {
+                        I.ident = I.xf2.header().ident_full;
+                        I.content_done = true;
+                    }
                     for (int g = 0; g < I.n; g++) slot2 = std::max<size_t>(slot2, I.xf2.read_bytes(g));     // the managed ordinals' largest
                     FILE_STORAGE_INFO si;
                     if (!I.xf2.spot_check(opt.expfile2_spot, seed, &why)) why = "spot check: " + why;
@@ -1741,10 +1755,14 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
             I.cx = true;
             I.stride = slot2;
             I.xf2_status = strf("compact file %s in use: the RAM arena holds compact records in slots of %zu bytes (raw %zu); %llu records "
-                                "(layout v%u), %d checked (%.1f ms)", opt.expfile2_path.c_str(), slot2, I.rec,
+                                "(layout v%u), %d checked (%.1f ms)", eff_xf2_path.c_str(), slot2, I.rec,
                                 (unsigned long long)I.xf2.header().n_records, (unsigned)I.xf2.header().layout_version, opt.expfile2_spot + 2, xt.ms());
-        } else
-            I.xf2_status = strf("compact file %s not used: %s; the RAM arena holds raw records", opt.expfile2_path.c_str(), why.c_str());
+        } else {
+            if (I.ncx_only) die("Tiers: .ncxmodel requires compact file %s, but it could not be opened: %s", eff_xf2_path.c_str(), why.c_str());
+            I.xf2_status = strf("compact file %s not used: %s; the RAM arena holds raw records", eff_xf2_path.c_str(), why.c_str());
+        }
+    } else if (I.ncx_only) {
+        die("Tiers: .ncxmodel checkpoint has no experts2.ncx path");
     }
     I.tier.assign((size_t)I.n, SSD);
     I.slot.assign((size_t)I.n, -1);
@@ -3010,8 +3028,8 @@ int Tiers::refill_start(int g) {
     j->state = PR_PREP;
     j->done.store(0, std::memory_order_relaxed);
     I.tier[(size_t)g] = T_FILLING;
-    Req* q = I.alloc_req(g, K_FILL, -1, -1, false, false);      // from the shard: canonical bytes, straight into the upload buffer
-    q->dst = j->bufA;
+    Req* q = I.alloc_req(g, K_FILL, -1, -1, false, I.ncx_only);
+    if (!q->x2) q->dst = j->bufA;                               // shard read lands in bufA; x2 reads into q->stage then expands into bufA
     q->promo = j;
     I.st.bytes_read += q->len;
     I.start_read(q);
@@ -3531,8 +3549,36 @@ bool Tiers::ram_resident(int g) const {
     return im->tier[(size_t)g] == RAM;           // not demoting / loading / prefetching: its record is complete
 }
 void Tiers::ram_canonical(int g, u8* dst) const {
-    if (g < 0 || g >= im->n || im->tier[(size_t)g] != RAM) die("Tiers::ram_canonical: expert %d is not a complete RAM resident", g);
-    im->slot_to_canonical(im->ram_ptr(im->slot[(size_t)g]), dst);
+    if (g < 0 || g >= im->n) die("Tiers::ram_canonical: expert %d out of range", g);
+    if (im->tier[(size_t)g] == RAM) {
+        im->slot_to_canonical(im->ram_ptr(im->slot[(size_t)g]), dst);
+        return;
+    }
+    if (im->ncx_only && im->xf2.is_open()) {
+        struct TlsCx {
+            u8* buf = nullptr;
+            size_t cap = 0;
+            ~TlsCx() { if (buf) VirtualFree(buf, 0, MEM_RELEASE); }
+            u8* get(size_t n) {
+                if (cap < n) {
+                    if (buf) VirtualFree(buf, 0, MEM_RELEASE);
+                    cap = (n + 65535) & ~(size_t)65535;
+                    buf = (u8*)VirtualAlloc(nullptr, cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                    if (!buf) die("Tiers::ram_canonical: out of memory (%zu bytes)", cap);
+                }
+                return buf;
+            }
+        };
+        thread_local TlsCx tls;
+        const u32 rbytes = im->xf2.read_bytes(g);
+        u8* tmp = tls.get(rbytes);
+        u32 got = 0;
+        if (!expfile::read_at(im->xf2.handle(), im->xf2.offset(g), tmp, rbytes, &got) || got < im->xf2.entry(g).length)
+            die("Tiers::ram_canonical: .ncxmodel read of expert %d failed", g);
+        cx::to_canonical(tmp, dst);
+        return;
+    }
+    die("Tiers::ram_canonical: expert %d is not a complete RAM resident", g);
 }
 u8* Tiers::borrow_ram(size_t bytes) {
     Impl& I = *im;
@@ -3871,6 +3917,7 @@ double Tiers::Impl::bench(int kind, const std::vector<int>& gs, int inflight, st
 bool Tiers::expfile_active() const { return im->xf_active(); }
 bool Tiers::compact_arena() const { return im->cx; }
 bool Tiers::expfile2_active() const { return im->xf2_active(); }
+bool Tiers::ncx_only() const { return im->ncx_only; }
 std::string Tiers::expfile2_status() const {
     std::lock_guard<std::mutex> lk(im->xf_mu);
     return im->xf2_status;

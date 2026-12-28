@@ -124,7 +124,7 @@ bool File::open(const std::string& path, const Expect& want, std::string* why) {
     if (d.kind != KIND_FULL && !(want.allow_partial && d.kind == KIND_PARTIAL)) return fail("partial (test) file: not usable");
     if (d.layout_version != want.layout_version) return fail("compact record layout version differs from the reader's");
     if (d.layout_probe != want.layout_probe) return fail("encoder probe differs from the reader's encoder");
-    if ((want.ident_has_content ? d.ident_full : d.ident_layout) != want.ident) return fail("written for a different checkpoint (identity)");
+    if (want.ident != 0 && (want.ident_has_content ? d.ident_full : d.ident_layout) != want.ident) return fail("written for a different checkpoint (identity)");
     if (d.n_ord < want.n_ord || d.n_experts != want.n_experts || d.latent != want.latent || d.hidden != want.hidden || d.raw_record_bytes != want.raw_record_bytes)
         return fail("geometry differs");
     if ((d.kind == KIND_FULL ? d.n_records != (u64)d.n_ord * d.n_experts : (d.n_records == 0 || d.n_records > (u64)d.n_ord * d.n_experts)) || d.table_offset != HEADER_BYTES || d.entry_bytes != ENTRY_BYTES ||
