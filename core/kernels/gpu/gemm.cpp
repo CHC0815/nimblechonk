@@ -1576,15 +1576,14 @@ static void gemm_rht_release() {
 
 static void gemm_rht_strip(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, const char* who) {
     const int b_rht = (W.kind == MatKind::NVFP4) ? 128 : 64;
-    // Reuse scratch buffers across all 32 GDP blocks per prefill segment (zero per-layer cuMemAlloc/cuMemFree syncs!)
-    const size_t x_bytes = (size_t)M * (size_t)W.cols * sizeof(f32);
+    // Chunk M into <= 4096-token slices so X_rot stays <= 48 MiB even on 64K+ prefill segments!
+    const int m_chunk = std::min(M, 4096);
+    const size_t x_bytes = (size_t)m_chunk * (size_t)W.cols * sizeof(f32);
     if (x_bytes > g_rht_x_cap) {
         if (g_rht_x) release(g_rht_x);
         g_rht_x = alloc(x_bytes);
         g_rht_x_cap = x_bytes;
     }
-    rht_rotate_batch(X, ldx, g_rht_x, M, W.cols, b_rht);
-    // Decode W[r0..r0+nr) in 4096-row BF16 strips (24 MiB -> 4x fewer GEMM launches vs 1024)
     const int strip_rows = std::min(nr, 4096);
     const size_t w_bytes = (size_t)strip_rows * (size_t)W.cols * 2u + 64u;
     if (w_bytes > g_rht_w_cap) {
@@ -1592,12 +1591,23 @@ static void gemm_rht_strip(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y
         g_rht_w = alloc(w_bytes);
         g_rht_w_cap = w_bytes;
     }
+    // Outer loop over weight strips so each decoded strip is reused across ALL m_chunk slices of X (decodes W only ONCE!)
     for (int s = 0; s < nr; s += strip_rows) {
         const int cur = std::min(strip_rows, nr - s);
+        // CRITICAL: evict any cached g_mx wide-form decode keyed by g_rht_w BEFORE overwriting g_rht_w!
+        gemm_mv_forget_at(g_rht_w);
         mat_decode_bf16_rows(W, r0 + s, cur, g_rht_w);
         Mat mbf{MatKind::BF16, cur, W.cols, g_rht_w, 0, 1.0f};
-        gemm_run(make_op(mbf, who), g_rht_x, W.cols, Y + (size_t)s * 4u, ldy, M, flags, clamp, who);
+        const WOp op = make_op(mbf, who);
+        for (int m0 = 0; m0 < M; m0 += m_chunk) {
+            const int mc = std::min(m_chunk, M - m0);
+            const dptr Xm = X + (size_t)m0 * (size_t)ldx * sizeof(f32);
+            const dptr Ym = Y + ((size_t)m0 * (size_t)ldy + (size_t)s) * sizeof(f32);
+            rht_rotate_batch(Xm, ldx, g_rht_x, mc, W.cols, b_rht);
+            gemm_run(op, g_rht_x, W.cols, Ym, ldy, mc, flags, clamp, who);
+        }
     }
+    gemm_mv_forget_at(g_rht_w);
 }
 
 void gemm_ex(const Mat& W, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp) {

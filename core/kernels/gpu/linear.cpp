@@ -1835,12 +1835,12 @@ __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, 
 
 extern "C" {
 
-// Grid: (cols / B_RHT, M), Block: (B_RHT)
+// Grid: (M, cols / B_RHT), Block: (B_RHT) — blockIdx.x=row avoids CUDA's 65,535 gridDim.y limit!
 __global__ void rht_rotate_f32(const float* __restrict__ X, int ldx, float* __restrict__ Y, int cols, int b_rht) {
     __shared__ float sh[128];
     int tid = threadIdx.x;
-    int blk = blockIdx.x;
-    int row = blockIdx.y;
+    int row = blockIdx.x;
+    int blk = blockIdx.y;
     int c = blk * b_rht + tid;
     sh[tid] = X[(size_t)row * (size_t)ldx + (size_t)c] * rht_sgn_dev(tid);
     for (int len = 1; len < b_rht; len <<= 1) {
@@ -1990,7 +1990,7 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
         const int b_rht = (W.kind == MatKind::NVFP4) ? 128 : 64;
         int cols = W.cols, ldx = W.cols, br = b_rht;
         void* rargs[] = {&x, &ldx, &qr.x_rot_buf, &cols, &br};
-        launch(qr.rht_rot, (u32)(cols / b_rht), (u32)B, 1, (u32)b_rht, 1, 1, 0, rargs);
+        launch(qr.rht_rot, (u32)B, (u32)(cols / b_rht), 1, (u32)b_rht, 1, 1, 0, rargs);
         const int nb = cols / 32;
         const u32 T = (u32)((nb + 31) / 32 * 32);
         int R = (B <= 2) ? 8 : 4;
@@ -2128,7 +2128,7 @@ Mat mat_upload(const HostMat& h) {
 void rht_rotate_batch(dptr X, int ldx, dptr X_rot, int M, int cols, int block_len) {
     QuantRhtKernels& qr = qr_kernels();
     void* args[] = {&X, &ldx, &X_rot, &cols, &block_len};
-    launch(qr.rht_rot, (u32)(cols / block_len), (u32)M, 1, (u32)block_len, 1, 1, 0, args);
+    launch(qr.rht_rot, (u32)M, (u32)(cols / block_len), 1, (u32)block_len, 1, 1, 0, args);
 }
 
 void mat_decode_bf16_rows(const Mat& W, int r0, int nr, dptr dst_bf16) {
