@@ -403,10 +403,12 @@ def main():
         from huggingface_hub import HfApi
         if not token:
             raise SystemExit("HF write token required for --upload-repo (pass --hf-token or set HF_TOKEN)")
+        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
         api = HfApi(token=token)
         api.create_repo(repo_id=args.upload_repo, repo_type="model", exist_ok=True)
         print(f"[ncx_pack] uploading {out_dir} -> https://huggingface.co/{args.upload_repo} ...")
-        api.upload_large_folder(
+        upload_fn = getattr(api, "upload_large_folder", None) or api.upload_folder
+        upload_fn(
             folder_path=str(out_dir),
             repo_id=args.upload_repo,
             repo_type="model",
