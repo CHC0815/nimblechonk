@@ -457,13 +457,14 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                    cpu_hard_cap_pct, hard_threads, cpu_soft_cap_pct, soft_threads);
     }
 
-    // TierOptions with hard RAM limit cap (default 24 GiB) and HARD OS MemAvailable floor (default 3.0 GiB)
+    // TierOptions with hard RAM limit cap (default 24 GiB) and SOFT OS MemAvailable reserve (default 4.0 GiB)
+    // Leaving ram_reserve_soft_gib free at startup keeps desktop/browser spikes above the 3.0 GiB hard floor.
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     GlobalMemoryStatusEx(&ms);
     const double gib = 1024.0 * 1024.0 * 1024.0;
     const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
-    double avail_ram = std::max(0.0, (double)ms.ullAvailPhys - ram_reserve_hard_gib * gib);
+    double avail_ram = std::max(0.0, (double)ms.ullAvailPhys - ram_reserve_soft_gib * gib);
     double ram = (ram_limit_gib > 0.0)
                      ? std::min(ram_limit_gib * gib, avail_ram)
                      : avail_ram;
@@ -832,9 +833,11 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tp;
 
     size_t first = 0;
-    // Hard RAM guardrail: refuse oversized layer-major ingest if MemAvailable < ram_reserve_hard_gib
+    // Critical OOM RAM guardrail: Engine::ingest already shrinks its own reader buffers (~0.23 GB) and borrows
+    // temporary RAM from the arena via borrow_ram(), so only disable layer-major prefill under severe OS pressure (< 1.25 GiB).
     const double mem_avail_gib = nc_platform_mem_available_gib();
-    const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ram_reserve_hard_gib);
+    const double ingest_min_avail_gib = std::min(1.25, ram_reserve_hard_gib);
+    const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ingest_min_avail_gib);
 
     auto prefill_chunk = [&](size_t begin_idx, size_t end_idx) -> bool {
         if (end_idx <= begin_idx) return true;
