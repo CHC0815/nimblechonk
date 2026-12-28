@@ -1516,16 +1516,38 @@ __device__ __forceinline__ float dec_e2m1_plain(u32 w, int k) {
     return dec_e2m1_s(w, k) * 8.5070591730234615865843651857942e37f; // * 2^126
 }
 
+__device__ __forceinline__ u64 qr_ef_pol() {
+    u64 p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
+__device__ __forceinline__ uint4 qr_ld4_ef(const void* q, u64 p) {
+    uint4 v;
+    asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ float dot_q6_grp(u32 pk24, float4 xv) {
     float q0 = (float)((int)(pk24 & 63u) - 32);
     float q1 = (float)((int)((pk24 >> 6) & 63u) - 32);
     float q2 = (float)((int)((pk24 >> 12) & 63u) - 32);
     float q3 = (float)((int)((pk24 >> 18) & 63u) - 32);
-    return fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+    float a0 = fmaf(q0, xv.x, q1 * xv.y);
+    float a1 = fmaf(q2, xv.z, q3 * xv.w);
+    return a0 + a1;
 }
 
-// Fast NVFP4 mat-vec: 1 thread per 32 cols, 128-bit uint4 coalesced load, 3-op DEC-0 register E2M1 decode,
-// register-preloaded X for B=1 & B=2 (MTP hot path!).
+__device__ __forceinline__ float dot_e2m1_word(u32 w, float4 xa, float4 xb) {
+    // 4-chain independent FMA ILP (hides FMA latency vs serial 8-deep chain)
+    float c0 = fmaf(dec_e2m1_s(w, 0), xa.x, dec_e2m1_s(w, 4) * xb.x);
+    float c1 = fmaf(dec_e2m1_s(w, 1), xa.y, dec_e2m1_s(w, 5) * xb.y);
+    float c2 = fmaf(dec_e2m1_s(w, 2), xa.z, dec_e2m1_s(w, 6) * xb.z);
+    float c3 = fmaf(dec_e2m1_s(w, 3), xa.w, dec_e2m1_s(w, 7) * xb.w);
+    return (c0 + c1) + (c2 + c3);
+}
+
+// Fast NVFP4 mat-vec: 1 thread per 32 cols, L2::evict_first 128-bit uint4 loads, RU=2 double-row load unroll,
+// 3-op DEC-0 register E2M1 decode, 4-chain FMA ILP, register-preloaded X for B=1 & B=2 (MTP hot path!).
 template <int NBATCH>
 __device__ void mv_nvfp4_core(const u8* __restrict__ W, const u8* __restrict__ S, const float* __restrict__ X,
                               float* __restrict__ Y, int rows, int cols, int R, float global_scale, int act, float clamp) {
@@ -1541,6 +1563,7 @@ __device__ void mv_nvfp4_core(const u8* __restrict__ W, const u8* __restrict__ S
 
     const float XSC = 7.9228162514264337593543950336e28f; // 2^96
     const float GSC = global_scale * 1073741824.0f;       // * 2^30 (2^96 * 2^-126 * 2^30 = 1.0)
+    const u64 pol = qr_ef_pol();
 
     float4 xv[NBATCH <= 2 ? NBATCH : 1][8];
     if (tid < nb && NBATCH <= 2) {
@@ -1558,13 +1581,68 @@ __device__ void mv_nvfp4_core(const u8* __restrict__ W, const u8* __restrict__ S
     const size_t row_w = (size_t)(cols >> 1);
     const size_t row_s = (size_t)(cols >> 4);
 
-    for (int ri = 0; ri < n_r; ++ri) {
+    // RU=2 double-row unroll: issue both rows' uint4 + scale loads before consuming either
+    int ri = 0;
+    for (; ri + 1 < n_r; ri += 2) {
+        const int ra = r0 + ri, rb = ra + 1;
+        float acc_a[NBATCH], acc_b[NBATCH];
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) { acc_a[b] = 0.0f; acc_b[b] = 0.0f; }
+        if (tid < nb) {
+            const uint4 w4a = qr_ld4_ef(W + (size_t)ra * row_w + (size_t)tid * 16u, pol);
+            const uint4 w4b = qr_ld4_ef(W + (size_t)rb * row_w + (size_t)tid * 16u, pol);
+            const u16 s2a = *(const u16*)(S + (size_t)ra * row_s + (size_t)tid * 2u);
+            const u16 s2b = *(const u16*)(S + (size_t)rb * row_s + (size_t)tid * 2u);
+            const float sc0a = e4m3_to_f32_dev(s2a & 0xFFu) * GSC;
+            const float sc1a = e4m3_to_f32_dev(s2a >> 8) * GSC;
+            const float sc0b = e4m3_to_f32_dev(s2b & 0xFFu) * GSC;
+            const float sc1b = e4m3_to_f32_dev(s2b >> 8) * GSC;
+            const u32 wsa[4] = {w4a.x, w4a.y, w4a.z, w4a.w};
+            const u32 wsb[4] = {w4b.x, w4b.y, w4b.z, w4b.w};
+            #pragma unroll
+            for (int b = 0; b < NBATCH; ++b) {
+                float p0a = 0.0f, p1a = 0.0f, p0b = 0.0f, p1b = 0.0f;
+                const float4* xbp = (NBATCH <= 2) ? nullptr : (const float4*)(X + (size_t)b * (size_t)cols + tid * 32);
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    float4 xa, xb;
+                    if (NBATCH <= 2) {
+                        xa = xv[b][2 * wi];
+                        xb = xv[b][2 * wi + 1];
+                    } else {
+                        float4 r1 = xbp[2 * wi], r2 = xbp[2 * wi + 1];
+                        xa = make_float4(r1.x * XSC, r1.y * XSC, r1.z * XSC, r1.w * XSC);
+                        xb = make_float4(r2.x * XSC, r2.y * XSC, r2.z * XSC, r2.w * XSC);
+                    }
+                    float ta = dot_e2m1_word(wsa[wi], xa, xb);
+                    float tb = dot_e2m1_word(wsb[wi], xa, xb);
+                    if (wi < 2) { p0a += ta; p0b += tb; } else { p1a += ta; p1b += tb; }
+                }
+                acc_a[b] = fmaf(p0a, sc0a, p1a * sc1a);
+                acc_b[b] = fmaf(p0b, sc0b, p1b * sc1b);
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) {
+            float va = acc_a[b], vb = acc_b[b];
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 16); vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 16);
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 8);  vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 8);
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 4);  vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 4);
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 2);  vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 2);
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 1);  vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 1);
+            if (lane == 0) {
+                sm[(b * R + ri) * nwarp + warp] = va;
+                sm[(b * R + ri + 1) * nwarp + warp] = vb;
+            }
+        }
+    }
+    for (; ri < n_r; ++ri) {
         const int r = r0 + ri;
         float acc[NBATCH];
         #pragma unroll
         for (int b = 0; b < NBATCH; ++b) acc[b] = 0.0f;
         if (tid < nb) {
-            const uint4 w4 = *(const uint4*)(W + (size_t)r * row_w + (size_t)tid * 16u);
+            const uint4 w4 = qr_ld4_ef(W + (size_t)r * row_w + (size_t)tid * 16u, pol);
             const u16 s2 = *(const u16*)(S + (size_t)r * row_s + (size_t)tid * 2u);
             const float sc0 = e4m3_to_f32_dev(s2 & 0xFFu) * GSC;
             const float sc1 = e4m3_to_f32_dev(s2 >> 8) * GSC;
@@ -1575,7 +1653,6 @@ __device__ void mv_nvfp4_core(const u8* __restrict__ W, const u8* __restrict__ S
                 const float4* xbp = (NBATCH <= 2) ? nullptr : (const float4*)(X + (size_t)b * (size_t)cols + tid * 32);
                 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
-                    const u32 w = ws[wi];
                     float4 xa, xb;
                     if (NBATCH <= 2) {
                         xa = xv[b][2 * wi];
@@ -1585,14 +1662,7 @@ __device__ void mv_nvfp4_core(const u8* __restrict__ W, const u8* __restrict__ S
                         xa = make_float4(ra.x * XSC, ra.y * XSC, ra.z * XSC, ra.w * XSC);
                         xb = make_float4(rb.x * XSC, rb.y * XSC, rb.z * XSC, rb.w * XSC);
                     }
-                    float t = fmaf(dec_e2m1_s(w, 0), xa.x,
-                              fmaf(dec_e2m1_s(w, 1), xa.y,
-                              fmaf(dec_e2m1_s(w, 2), xa.z,
-                              fmaf(dec_e2m1_s(w, 3), xa.w,
-                              fmaf(dec_e2m1_s(w, 4), xb.x,
-                              fmaf(dec_e2m1_s(w, 5), xb.y,
-                              fmaf(dec_e2m1_s(w, 6), xb.z,
-                                   dec_e2m1_s(w, 7) * xb.w)))))));
+                    float t = dot_e2m1_word(ws[wi], xa, xb);
                     if (wi < 2) p0 += t; else p1 += t;
                 }
                 acc[b] = fmaf(p0, sc0, p1 * sc1);
@@ -1651,7 +1721,61 @@ __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, 
     const size_t row_w = (size_t)cols * 3u / 4u;
     const size_t row_s = (size_t)(cols >> 5);
 
-    for (int ri = 0; ri < n_r; ++ri) {
+    int ri = 0;
+    for (; ri + 1 < n_r; ri += 2) {
+        const int ra = r0 + ri, rb = ra + 1;
+        float acc_a[NBATCH], acc_b[NBATCH];
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) { acc_a[b] = 0.0f; acc_b[b] = 0.0f; }
+        if (tid < nb) {
+            const uint2* wpa = (const uint2*)(W + (size_t)ra * row_w + (size_t)tid * 24u);
+            const uint2* wpb = (const uint2*)(W + (size_t)rb * row_w + (size_t)tid * 24u);
+            uint2 a0 = wpa[0], a1 = wpa[1], a2 = wpa[2];
+            uint2 b0 = wpb[0], b1 = wpb[1], b2 = wpb[2];
+            const float sca = fp16_to_f32_dev(S[(size_t)ra * row_s + (size_t)tid]);
+            const float scb = fp16_to_f32_dev(S[(size_t)rb * row_s + (size_t)tid]);
+            const u32 ga[8] = {
+                a0.x & 0xFFFFFFu, (a0.x >> 24) | ((a0.y & 0xFFFFu) << 8),
+                (a0.y >> 16) | ((a1.x & 0xFFu) << 16), a1.x >> 8,
+                a1.y & 0xFFFFFFu, (a1.y >> 24) | ((a2.x & 0xFFFFu) << 8),
+                (a2.x >> 16) | ((a2.y & 0xFFu) << 16), a2.y >> 8
+            };
+            const u32 gb[8] = {
+                b0.x & 0xFFFFFFu, (b0.x >> 24) | ((b0.y & 0xFFFFu) << 8),
+                (b0.y >> 16) | ((b1.x & 0xFFu) << 16), b1.x >> 8,
+                b1.y & 0xFFFFFFu, (b1.y >> 24) | ((b2.x & 0xFFFFu) << 8),
+                (b2.x >> 16) | ((b2.y & 0xFFu) << 16), b2.y >> 8
+            };
+            #pragma unroll
+            for (int b = 0; b < NBATCH; ++b) {
+                const float4* xbp = (NBATCH <= 2) ? xv[b] : (const float4*)(X + (size_t)b * (size_t)cols + tid * 32);
+                float ta0 = 0.0f, ta1 = 0.0f, tb0 = 0.0f, tb1 = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; k += 2) {
+                    ta0 += dot_q6_grp(ga[k], xbp[k]);
+                    ta1 += dot_q6_grp(ga[k + 1], xbp[k + 1]);
+                    tb0 += dot_q6_grp(gb[k], xbp[k]);
+                    tb1 += dot_q6_grp(gb[k + 1], xbp[k + 1]);
+                }
+                acc_a[b] = (ta0 + ta1) * sca;
+                acc_b[b] = (tb0 + tb1) * scb;
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < NBATCH; ++b) {
+            float va = acc_a[b], vb = acc_b[b];
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 16); vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 16);
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 8);  vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 8);
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 4);  vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 4);
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 2);  vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 2);
+            va += __shfl_xor_sync(0xFFFFFFFFu, va, 1);  vb += __shfl_xor_sync(0xFFFFFFFFu, vb, 1);
+            if (lane == 0) {
+                sm[(b * R + ri) * nwarp + warp] = va;
+                sm[(b * R + ri + 1) * nwarp + warp] = vb;
+            }
+        }
+    }
+    for (; ri < n_r; ++ri) {
         const int r = r0 + ri;
         float acc[NBATCH];
         #pragma unroll
@@ -1673,10 +1797,13 @@ __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, 
             #pragma unroll
             for (int b = 0; b < NBATCH; ++b) {
                 const float4* xbp = (NBATCH <= 2) ? xv[b] : (const float4*)(X + (size_t)b * (size_t)cols + tid * 32);
-                float t = 0.0f;
+                float t0 = 0.0f, t1 = 0.0f;
                 #pragma unroll
-                for (int k = 0; k < 8; ++k) t += dot_q6_grp(g[k], xbp[k]);
-                acc[b] = t * sc;
+                for (int k = 0; k < 8; k += 2) {
+                    t0 += dot_q6_grp(g[k], xbp[k]);
+                    t1 += dot_q6_grp(g[k + 1], xbp[k + 1]);
+                }
+                acc[b] = (t0 + t1) * sc;
             }
         }
         #pragma unroll

@@ -1566,23 +1566,38 @@ GemmPlan gemm_plan_mv(const Mat& W, int M) {
     return p;
 }
 
+static dptr g_rht_x = 0, g_rht_w = 0;
+static size_t g_rht_x_cap = 0, g_rht_w_cap = 0;
+
+static void gemm_rht_release() {
+    if (g_rht_x) { release(g_rht_x); g_rht_x = 0; g_rht_x_cap = 0; }
+    if (g_rht_w) { release(g_rht_w); g_rht_w = 0; g_rht_w_cap = 0; }
+}
+
 static void gemm_rht_strip(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, const char* who) {
     const int b_rht = (W.kind == MatKind::NVFP4) ? 128 : 64;
-    // Rotate X [M][cols] -> temporary X_rot [M][cols]
+    // Reuse scratch buffers across all 32 GDP blocks per prefill segment (zero per-layer cuMemAlloc/cuMemFree syncs!)
     const size_t x_bytes = (size_t)M * (size_t)W.cols * sizeof(f32);
-    dptr x_rot = alloc(x_bytes);
-    rht_rotate_batch(X, ldx, x_rot, M, W.cols, b_rht);
-    // Decode W[r0..r0+nr) in 1024-row BF16 strips (6 MiB) and run native BF16 Tensor Core GEMM!
-    const int strip_rows = std::min(nr, 1024);
-    dptr w_bf16 = alloc((size_t)strip_rows * (size_t)W.cols * 2u + 64u);
+    if (x_bytes > g_rht_x_cap) {
+        if (g_rht_x) release(g_rht_x);
+        g_rht_x = alloc(x_bytes);
+        g_rht_x_cap = x_bytes;
+    }
+    rht_rotate_batch(X, ldx, g_rht_x, M, W.cols, b_rht);
+    // Decode W[r0..r0+nr) in 4096-row BF16 strips (24 MiB -> 4x fewer GEMM launches vs 1024)
+    const int strip_rows = std::min(nr, 4096);
+    const size_t w_bytes = (size_t)strip_rows * (size_t)W.cols * 2u + 64u;
+    if (w_bytes > g_rht_w_cap) {
+        if (g_rht_w) release(g_rht_w);
+        g_rht_w = alloc(w_bytes);
+        g_rht_w_cap = w_bytes;
+    }
     for (int s = 0; s < nr; s += strip_rows) {
         const int cur = std::min(strip_rows, nr - s);
-        mat_decode_bf16_rows(W, r0 + s, cur, w_bf16);
-        Mat mbf{MatKind::BF16, cur, W.cols, w_bf16, 0, 1.0f};
-        gemm_run(make_op(mbf, who), x_rot, W.cols, Y + (size_t)s * 4u, ldy, M, flags, clamp, who);
+        mat_decode_bf16_rows(W, r0 + s, cur, g_rht_w);
+        Mat mbf{MatKind::BF16, cur, W.cols, g_rht_w, 0, 1.0f};
+        gemm_run(make_op(mbf, who), g_rht_x, W.cols, Y + (size_t)s * 4u, ldy, M, flags, clamp, who);
     }
-    release(w_bf16);
-    release(x_rot);
 }
 
 void gemm_ex(const Mat& W, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp) {
@@ -1636,6 +1651,7 @@ void gemm_mv_forget() {
     g_mx.clear();
     g_mx_used = 0;
     g_mh_x = MhX();
+    gemm_rht_release();
 }
 
 void gemm_mv_forget_at(dptr w) {

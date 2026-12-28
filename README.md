@@ -4,8 +4,8 @@
 
 **Fast, lean, Linux-first native C++20/CUDA/AVX-512 inference engine & OpenAI server for full native MXFP4 Mistral 5 Nano 95B-A7B on consumer hardware.**
 
-- **Up to 202.2 tok/s** warm decode (193–202 tok/s math/reasoning, **157.8 tok/s** code, **161.4 tok/s** non-speculative B=1) and **1,804 tok/s** 30K prefill on **RTX 5070 Ti 16 GB + Ryzen 9 9900X + 30 GiB RAM + NVMe** — keeping all 14,336 routed MoE experts in **full native MXFP4** with zero 2-bit degradation.
-- Clean two-part architecture: **`core/`** (Blackwell `fma.rn.f16x2` MXFP8 dense projections, `L2::evict_first` + Q8 `__dp4a` MXFP4 experts, Zen 5 AVX-512 multi-input `vpshufb`/`vpdpbusd` `experts2.ncx`, `io_uring` `O_DIRECT`, exclusive 3-tier VRAM/RAM/NVMe paging, MTP B=2 & sub-ms Q8 DFlash2 speculative decoding, DuoAttention Sink+Window KV compaction) and **`handling/`** (YAML config, Hard+Soft CPU/RAM/VRAM guardrails, True Multi-Branch Compressed-Edge Radix Trie + System-Prompt Root Anchoring + NVMe Spillover, OpenAI streaming API on `:4001`, NemoChonk Strata web console).
+- **Up to 213.4 tok/s** warm decode (**174–178 tok/s** C++20 code, **161.4 tok/s** non-speculative B=1), **512K (`2^19`) context** with **0 MiB GPU K/V**, and **1,804 tok/s** 30K prefill on **RTX 5070 Ti 16 GB + Ryzen 9 9900X + 30 GiB RAM + NVMe** — keeping all 14,336 routed MoE experts in **full native MXFP4** with zero 2-bit degradation.
+- Clean two-part architecture: **`core/`** (RHT-128 Blackwell NVFP4 GDP `wqkvg` + MXFP8 `wo`, optional RHT-64 6-bit `lm_head`, HorizonKV-style zero-copy PCIe host-mapped FP8 K/V + VRAM sparse indexer, `L2::evict_first` + Q8 `__dp4a` MXFP4 experts, Zen 5 AVX-512 `experts2.ncx`, `io_uring` `O_DIRECT`, exclusive 3-tier VRAM/RAM/NVMe paging, MTP B=2 & sub-ms Q8 DFlash2 speculative decoding, DuoAttention Sink+Window KV compaction) and **`handling/`** (YAML config, Hard+Soft CPU/RAM/VRAM guardrails, True Multi-Branch Compressed-Edge Radix Trie + System-Prompt Root Anchoring + NVMe Spillover, OpenAI streaming API on `:4001`, NemoChonk Strata web console).
 
 ---
 
@@ -27,16 +27,17 @@ Hardware: **AMD Ryzen 9 9900X** (12C/24T, Zen 5 AVX-512), **NVIDIA RTX 5070 Ti 1
 
 ### Speed & Precision Highlights (Default Fastest Config Out of the Box)
 
-| Configuration / Workload | Weights / Precision | Decode Speed | Prefill / Latency | Fast-Memory Footprint |
+| Configuration / Workload | Weights / Precision | Decode Speed | Prefill / Context | Fast-Memory Footprint |
 |---|---|---:|---:|---|
-| **NimbleChonk Default** (`dense_fp8` + `MTP B=2` + `head2`) — **Math / Reasoning** | **Native MXFP4** experts + MXFP8 GDP + exact BF16 head | **202.2 tok/s** *(193–202)* | **176.9 tok/s** short / **1,804 tok/s** 30K | 2,899 VRAM + 8,148 compact RAM (`77.1%` resident) |
-| **NimbleChonk Default** (`dense_fp8` + `MTP B=2` + `head2`) — **Code (C++20)** | **Native MXFP4** experts + MXFP8 GDP + exact BF16 head | **157.8 tok/s** | **164.5 tok/s** | 67.9–70.6% VRAM hit rate |
+| **NimbleChonk Default** (`gdp_nvfp4` + `kv_host_kv` + `MTP 192` + `head2`) — **Peak / Math** | **Native MXFP4** experts + RHT-128 NVFP4 GDP + exact BF16 head | **213.4 tok/s** *(209–213)* | **512K (`2^19`) ctx**, `0 MiB` GPU K/V | **3,090 VRAM** + 7,468 RAM (`71%+` resident) |
+| **NimbleChonk Default** (`gdp_nvfp4` + `kv_host_kv` + `MTP 192` + `head2`) — **Code (C++20)** | **Native MXFP4** experts + RHT-128 NVFP4 GDP + exact BF16 head | **177.6 tok/s** *(172–178)* | **512K (`2^19`) ctx**, `224 ms` TTFT | 75% VRAM / 25% RAM / 0.1% SSD |
+| **NimbleChonk + `head_q6`** (`+ RHT-64 6-bit lm_head`, great for 12 GB GPUs) | **Native MXFP4** experts + RHT-128 NVFP4 GDP + 6-bit head | **142.5 tok/s** e2e | **512K (`2^19`) ctx** | **3,326 VRAM** (`+505` slots!) + 7,415 RAM |
 | **NimbleChonk Plain B=1** (`dense_fp8` + `head2`, no speculation) | **Native MXFP4** experts + MXFP8 GDP + exact BF16 head | **161.4 tok/s** | `0.00` SSD misses/tok | 79.0% VRAM hit rate |
 | **NimbleChonk + DFlash2 B=4** (`--dflash`, Q8 `__dp4a` + CUDA Graphs) | **Native MXFP4** experts + MXFP8 GDP/head + Q4 drafter | **145.3 tok/s** | **0.91 ms/round** draft (`2.11×` vs v0) | `cos=0.999997` GPU/CPU parity |
-| *Earlier Baseline* (BF16 dense + B=1, pre-optimization) | Native MXFP4 experts + BF16 GDP | *130.0 – 133.6 tok/s* | — | *2,735 VRAM + 7,683 RAM* |
+| *Earlier `dense_fp8` Default* (MXFP8 GDP, 256K VRAM KV) | Native MXFP4 experts + MXFP8 GDP | *202.2 peak / 157.8 code* | *256K ctx* | *2,821 VRAM + 7,782 RAM* |
 | *Standard `mmap` CPU/GPU Offload* (16 GB VRAM, 30 GiB RAM) | 2–3 bit requantized GGUF | *~5 – 35 tok/s* | Heavy page-cache thrash | Noticeable squared-ReLU quality loss |
 
-> **Note:** Only GDP mixer projections are quantized to MXFP8 (`core.dense_fp8: true`), causing a `0.39%` (`1/256`) top-1 match reduction and `0.00023` median KLD (`0.0021` mean KLD) for a `20%+` performance uplift (`--dense-fp8 off` keeps them bit-exact BF16). All 14,336 routed MoE experts stay full native MXFP4 and `lm_head` stays certified exact BF16 (`head2`).
+> **Note:** Default config quantizes GDP `wqkvg` with Random Hadamard-128 + Blackwell NVFP4 (`core.gdp_nvfp4: true`, keeping GDP `wo` in MXFP8), achieving **100.00% (`256/256`) Top-1 agreement** and **`0.00034` median KLD** (`0.0027` mean KLD, `+0.20%` PPL) vs canonical BF16 while freeing ~850 MiB VRAM. Zero-copy PCIe host-mapped FP8 K/V (`memory.kv_host_kv: true`) adds **`0.000000` extra KLD** while freeing all GPU K/V memory up to 512K–1M tokens. All 14,336 routed MoE experts stay full native MXFP4 and `lm_head` stays certified exact BF16 (`head2`).
 
 ### Subsystem Benchmarks
 

@@ -1426,6 +1426,14 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 auto prefill_cancelled = [&]() -> bool {
                     if (!client_ok) return true;
                     if (is_client_disconnected(cfd)) { client_ok = false; return true; }
+                    if (stream) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration<double>(now - last_ping).count() >= 3.0) {
+                            last_ping = now;
+                            static const char ka[] = ": keepalive\n\n";
+                            if (!send_all(cfd, ka, sizeof(ka) - 1)) { client_ok = false; return true; }
+                        }
+                    }
                     return false;
                 };
 
@@ -1635,6 +1643,14 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 auto prefill_cancelled = [&]() -> bool {
                     if (!client_ok) return true;
                     if (is_client_disconnected(cfd)) { client_ok = false; return true; }
+                    if (stream) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration<double>(now - last_ping).count() >= 3.0) {
+                            last_ping = now;
+                            static const char ka[] = ": keepalive\n\n";
+                            if (!send_all(cfd, ka, sizeof(ka) - 1)) { client_ok = false; return true; }
+                        }
+                    }
                     return false;
                 };
 
