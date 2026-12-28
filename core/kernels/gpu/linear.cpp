@@ -1505,6 +1505,43 @@ __device__ __forceinline__ u16 f32_to_bf16_dev(float v) {
     return (u16)(u >> 16);
 }
 
+__device__ __forceinline__ u8 f32_to_e4m3_sw(float v) {
+    u32 s = (v < 0.0f) ? 0x80u : 0u;
+    float a = fabsf(v);
+    if (!(a > 0.0f)) return (u8)s;
+    if (a >= 448.0f) return (u8)(s | 0x7Eu);
+    if (a < (1.0f / 64.0f)) {
+        u32 q = (u32)__float2int_rn(a * 512.0f);
+        if (q > 7u) q = 7u;
+        return (u8)(s | q);
+    }
+    u32 u = __float_as_uint(a);
+    int e = (int)((u >> 23) & 0xFFu) - 127 + 7;
+    u32 mant = u & 0x7FFFFFu;
+    u32 q = (mant + 0x00080000u) >> 20;
+    if (q >= 8u) { q = 0u; e += 1; }
+    if (e >= 15) { if (e > 15 || q > 6u) { e = 15; q = 6u; } }
+    return (u8)(s | ((u32)e << 3) | q);
+}
+
+__device__ __forceinline__ u16 f32x2_to_e4m3x2_dev(float a, float b) {
+#if __CUDA_ARCH__ >= 890
+    u16 out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
+    return out;
+#else
+    return (u16)f32_to_e4m3_sw(a) | ((u16)f32_to_e4m3_sw(b) << 8);
+#endif
+}
+
+__device__ __forceinline__ u8 amax_to_e8m0_dev(float amax) {
+    if (!(amax > 0.0f)) return 127u;
+    int e = (int)ceilf(log2f(amax * (1.0f / 448.0f))) + 127;
+    if (e < 1) e = 1;
+    if (e > 254) e = 254;
+    return (u8)e;
+}
+
 // Exact 3-op register E2M1 decode (zero local-memory spill, identical to expert.cpp DEC 0!):
 // returns exact e2m1(nibble k of w) * 2^-126. Caller scales X by 2^96 and scale by 2^30 (net 2^0 = 1.0).
 __device__ __forceinline__ float dec_e2m1_s(u32 w, int k) {
@@ -1923,11 +1960,85 @@ __global__ void decode_q6_bf16(const u8* __restrict__ W, const u16* __restrict__
         out[4 * k + 3] = f32_to_bf16_dev((float)((int)((pk >> 18) & 63u) - 32) * sc);
     }
 }
+// Strip-decode NVFP4 rows [r0..r0+nr) -> MXFP8 (E4M3 + E8M0 per 32 cols) for 2x faster FP8 Tensor Core prefill GEMM
+__global__ void decode_nvfp4_fp8(const u8* __restrict__ W, const u8* __restrict__ S, u8* __restrict__ dst_w,
+                                 u8* __restrict__ dst_s, int r0, int nr, int cols, float global_scale) {
+    int ri = blockIdx.x;
+    int tid = threadIdx.x;
+    int nb = cols >> 5;
+    if (ri >= nr || tid >= nb) return;
+    int r = r0 + ri;
+    const uint4 w4 = *(const uint4*)(W + (size_t)r * (size_t)(cols >> 1) + (size_t)tid * 16u);
+    const u16 s2 = *(const u16*)(S + (size_t)r * (size_t)(cols >> 4) + (size_t)tid * 2u);
+    const float sc0 = e4m3_to_f32_dev(s2 & 0xFFu) * global_scale;
+    const float sc1 = e4m3_to_f32_dev(s2 >> 8) * global_scale;
+    const u32 ws[4] = {w4.x, w4.y, w4.z, w4.w};
+    float vals[32];
+    float am = 0.0f;
+    #pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+        u32 w = ws[wi];
+        float s = (wi < 2) ? sc0 : sc1;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float v = dec_e2m1_plain(w, k) * s;
+            vals[wi * 8 + k] = v;
+            am = fmaxf(am, fabsf(v));
+        }
+    }
+    const u8 e8 = amax_to_e8m0_dev(am);
+    dst_s[(size_t)ri * (size_t)nb + (size_t)tid] = e8;
+    const float inv_s = ldexpf(1.0f, 127 - (int)e8);
+    u16* out16 = (u16*)(dst_w + (size_t)ri * (size_t)cols + (size_t)tid * 32u);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        out16[j] = f32x2_to_e4m3x2_dev(vals[2 * j] * inv_s, vals[2 * j + 1] * inv_s);
+    }
+}
+
+// Strip-decode Q6_RHT64 rows [r0..r0+nr) -> MXFP8 (E4M3 + E8M0 per 32 cols) for FP8 Tensor Core prefill GEMM
+__global__ void decode_q6_fp8(const u8* __restrict__ W, const u16* __restrict__ S, u8* __restrict__ dst_w,
+                              u8* __restrict__ dst_s, int r0, int nr, int cols) {
+    int ri = blockIdx.x;
+    int tid = threadIdx.x;
+    int nb = cols >> 5;
+    if (ri >= nr || tid >= nb) return;
+    int r = r0 + ri;
+    const uint2* wp = (const uint2*)(W + (size_t)r * ((size_t)cols * 3u / 4u) + (size_t)tid * 24u);
+    uint2 p0 = wp[0], p1 = wp[1], p2 = wp[2];
+    const u32 g[8] = {
+        p0.x & 0xFFFFFFu, (p0.x >> 24) | ((p0.y & 0xFFFFu) << 8),
+        (p0.y >> 16) | ((p1.x & 0xFFu) << 16), p1.x >> 8,
+        p1.y & 0xFFFFFFu, (p1.y >> 24) | ((p2.x & 0xFFFFu) << 8),
+        (p2.x >> 16) | ((p2.y & 0xFFu) << 16), p2.y >> 8
+    };
+    const float sc = fp16_to_f32_dev(S[(size_t)r * (size_t)nb + (size_t)tid]);
+    float vals[32];
+    float am = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        u32 pk = g[k];
+        vals[4 * k + 0] = (float)((int)(pk & 63u) - 32) * sc;
+        vals[4 * k + 1] = (float)((int)((pk >> 6) & 63u) - 32) * sc;
+        vals[4 * k + 2] = (float)((int)((pk >> 12) & 63u) - 32) * sc;
+        vals[4 * k + 3] = (float)((int)((pk >> 18) & 63u) - 32) * sc;
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(vals[4 * k + 0]), fabsf(vals[4 * k + 1])),
+                             fmaxf(fabsf(vals[4 * k + 2]), fabsf(vals[4 * k + 3]))));
+    }
+    const u8 e8 = amax_to_e8m0_dev(am);
+    dst_s[(size_t)ri * (size_t)nb + (size_t)tid] = e8;
+    const float inv_s = ldexpf(1.0f, 127 - (int)e8);
+    u16* out16 = (u16*)(dst_w + (size_t)ri * (size_t)cols + (size_t)tid * 32u);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        out16[j] = f32x2_to_e4m3x2_dev(vals[2 * j] * inv_s, vals[2 * j + 1] * inv_s);
+    }
+}
 }
 )CUDA";
 
 struct QuantRhtKernels {
-    Fn rht_rot{}, mv_nvfp4[4]{}, mv_q6[4]{}, dec_nvfp4{}, dec_q6{};
+    Fn rht_rot{}, mv_nvfp4[4]{}, mv_q6[4]{}, dec_nvfp4{}, dec_q6{}, dec_nvfp4_fp8{}, dec_q6_fp8{};
     dptr x_rot_buf = 0; // fixed 512 KB CUDA-graph-safe buffer for B <= 4 decode!
 };
 static QuantRhtKernels& qr_kernels() {
@@ -1945,6 +2056,8 @@ static QuantRhtKernels& qr_kernels() {
         r.mv_q6[3] = function(m, "mv_q6_b4");
         r.dec_nvfp4 = function(m, "decode_nvfp4_bf16");
         r.dec_q6 = function(m, "decode_q6_bf16");
+        r.dec_nvfp4_fp8 = function(m, "decode_nvfp4_fp8");
+        r.dec_q6_fp8 = function(m, "decode_q6_fp8");
         r.x_rot_buf = alloc((size_t)kMaxB * (size_t)kMaxCols * sizeof(f32));
         return r;
     }();
@@ -2145,6 +2258,23 @@ void mat_decode_bf16_rows(const Mat& W, int r0, int nr, dptr dst_bf16) {
         launch(qr.dec_q6, (u32)nr, 1, 1, nb, 1, 1, 0, args);
     } else {
         die("mat_decode_bf16_rows: unsupported kind %s", kind_name(W.kind));
+    }
+}
+
+void mat_decode_fp8_rows(const Mat& W, int r0, int nr, dptr dst_w_fp8, dptr dst_s_e8m0) {
+    QuantRhtKernels& qr = qr_kernels();
+    dptr w = W.w, s = W.s;
+    int cols = W.cols;
+    const u32 nb = (u32)(cols / 32);
+    if (W.kind == MatKind::NVFP4) {
+        f32 gs = W.global_scale;
+        void* args[] = {&w, &s, &dst_w_fp8, &dst_s_e8m0, &r0, &nr, &cols, &gs};
+        launch(qr.dec_nvfp4_fp8, (u32)nr, 1, 1, nb, 1, 1, 0, args);
+    } else if (W.kind == MatKind::Q6_RHT64) {
+        void* args[] = {&w, &s, &dst_w_fp8, &dst_s_e8m0, &r0, &nr, &cols};
+        launch(qr.dec_q6_fp8, (u32)nr, 1, 1, nb, 1, 1, 0, args);
+    } else {
+        die("mat_decode_fp8_rows: unsupported kind %s", kind_name(W.kind));
     }
 }
 

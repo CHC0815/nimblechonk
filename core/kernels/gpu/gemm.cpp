@@ -1584,30 +1584,47 @@ static void gemm_rht_strip(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y
         g_rht_x = alloc(x_bytes);
         g_rht_x_cap = x_bytes;
     }
-    const int strip_rows = std::min(nr, 4096);
-    const size_t w_bytes = (size_t)strip_rows * (size_t)W.cols * 2u + 64u;
+    // Decode W into MXFP8 (E4M3 + E8M0 per 32 cols) in 6144-row strips (~19 MiB) -> 2x faster Blackwell FP8 Tensor Core GEMM!
+    const int strip_rows = std::min(nr, 6144);
+    const size_t wpad = (((size_t)strip_rows * (size_t)W.cols) + 63u) & ~(size_t)63u;
+    const size_t sbytes = (size_t)strip_rows * (size_t)(W.cols / 32);
+    const size_t w_bytes = wpad + sbytes + 64u;
     if (w_bytes > g_rht_w_cap) {
         if (g_rht_w) release(g_rht_w);
         g_rht_w = alloc(w_bytes);
         g_rht_w_cap = w_bytes;
     }
-    // Outer loop over weight strips so each decoded strip is reused across ALL m_chunk slices of X (decodes W only ONCE!)
+    const dptr g_rht_s = g_rht_w + wpad;
+    const unsigned base_flags = flags & ~GEMM_SAME_X;
+    // If all M tokens fit in a single m_chunk, rotate X ONCE and reuse across all weight strips
+    if (M <= m_chunk) {
+        rht_rotate_batch(X, ldx, g_rht_x, M, W.cols, b_rht);
+        g_mh_x = MhX();
+    }
+    // Outer loop over weight strips so each decoded MXFP8 strip is reused across ALL m_chunk slices of X
     for (int s = 0; s < nr; s += strip_rows) {
         const int cur = std::min(strip_rows, nr - s);
         // CRITICAL: evict any cached g_mx wide-form decode keyed by g_rht_w BEFORE overwriting g_rht_w!
         gemm_mv_forget_at(g_rht_w);
-        mat_decode_bf16_rows(W, r0 + s, cur, g_rht_w);
-        Mat mbf{MatKind::BF16, cur, W.cols, g_rht_w, 0, 1.0f};
-        const WOp op = make_op(mbf, who);
-        for (int m0 = 0; m0 < M; m0 += m_chunk) {
-            const int mc = std::min(m_chunk, M - m0);
-            const dptr Xm = X + (size_t)m0 * (size_t)ldx * sizeof(f32);
-            const dptr Ym = Y + ((size_t)m0 * (size_t)ldy + (size_t)s) * sizeof(f32);
-            rht_rotate_batch(Xm, ldx, g_rht_x, mc, W.cols, b_rht);
-            gemm_run(op, g_rht_x, W.cols, Ym, ldy, mc, flags, clamp, who);
+        mat_decode_fp8_rows(W, r0 + s, cur, g_rht_w, g_rht_s);
+        Mat mfp8{MatKind::FP8, cur, W.cols, g_rht_w, g_rht_s, 1.0f};
+        const WOp op = make_op(mfp8, who);
+        if (M <= m_chunk) {
+            const dptr Ys = Y + (size_t)s * sizeof(f32);
+            gemm_run(op, g_rht_x, W.cols, Ys, ldy, M, base_flags, clamp, who);
+        } else {
+            for (int m0 = 0; m0 < M; m0 += m_chunk) {
+                const int mc = std::min(m_chunk, M - m0);
+                const dptr Xm = X + (size_t)m0 * (size_t)ldx * sizeof(f32);
+                const dptr Ym = Y + ((size_t)m0 * (size_t)ldy + (size_t)s) * sizeof(f32);
+                rht_rotate_batch(Xm, ldx, g_rht_x, mc, W.cols, b_rht);
+                g_mh_x = MhX();
+                gemm_run(op, g_rht_x, W.cols, Ym, ldy, mc, base_flags, clamp, who);
+            }
         }
     }
     gemm_mv_forget_at(g_rht_w);
+    g_mh_x = MhX();
 }
 
 void gemm_ex(const Mat& W, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp) {
@@ -1646,7 +1663,7 @@ void gemm_mv_scratch(dptr p, size_t bytes) {
 
 size_t gemm_mv_weights_bytes(const Mat& W, bool tiny) {
     if (W.cols % 256 || W.rows < 256 || W.cols <= 0) return 0;
-    const int kind = W.kind == MatKind::FP8 ? K_FP8 : K_BF16;
+    const int kind = (W.kind == MatKind::FP8 || W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) ? K_FP8 : K_BF16;
     return (mx_bytes(kind, W.rows, W.cols, tiny && kind == K_FP8) + 255) / 256 * 256;
 }
 
@@ -1698,8 +1715,7 @@ void gemm_mv_parts_run(dptr key, int rows, int cols, dptr X, int ldx, dptr Y, in
 }
 
 MvForm gemm_mv_form(const Mat& W) {
-    if (W.kind == MatKind::FP8) return {K_FP8, W.cols};
-    if (W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) return {K_BF16, W.cols};
+    if (W.kind == MatKind::FP8 || W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) return {K_FP8, W.cols};
     if (mat_is_mix11(W)) return {K_P12, W.cols};   // (the pass opens it to 12-bit rows, mix11.h)
     // make_op checks a packed matrix once, with two copies from the device: done here, before anything is queued. Inside the
     // first pass each of them waits for the GPU (0.3 s for 4,000 tokens)

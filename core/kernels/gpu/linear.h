@@ -53,6 +53,7 @@ void mat_release(Mat&);                   // only for a Mat returned by mat_uplo
 // Helpers for prefill GEMM on RHT-rotated quantized matrices (NVFP4 / Q6_RHT64)
 void rht_rotate_batch(dptr X, int ldx, dptr X_rot, int M, int cols, int block_len);
 void mat_decode_bf16_rows(const Mat& W, int r0, int nr, dptr dst_bf16);
+void mat_decode_fp8_rows(const Mat& W, int r0, int nr, dptr dst_w_fp8, dptr dst_s_e8m0);
 
 // y[b][r] = sum_c W[r][c] x[b][c]        x: [B][cols] fp32, y: [B][rows] fp32, fp32 accumulation
 void mv(const Mat& W, dptr x, dptr y, int B);
