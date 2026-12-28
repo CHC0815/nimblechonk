@@ -127,35 +127,65 @@ int main(int argc, char** argv) {
     x2::Entry* T = (x2::Entry*)(head.data() + x2::HEADER_BYTES);
     std::vector<u8> seen((size_t)n_rec, 0);
 
-    std::map<u32, EncodedRec> pending;
+    // Disk-backed out-of-order spool so peak RAM stays < 256 MB even on 12 GB free Colab when shard 1 starts at g > 0!
+    struct SpoolRef {
+        u32 g = 0;
+        u32 len = 0;
+        u32 n_live = 0;
+        u64 hash = 0;
+        u64 spool_off = 0;
+        u32 padded_len = 0;
+    };
+    const std::string spool_path = out_path + ".spool";
+    FILE* spool_fp = nullptr;
+    u64 spool_end = 0;
+    std::vector<u8> copy_buf;
+
+    std::map<u32, SpoolRef> pending;
     u32 next_write_g = 0;
     u64 cur_off = dofs;
     u64 total_rec_bytes = 0;
     u64 received = 0;
     u64 content_hash = 0xCBF29CE484222325ull;
 
+    auto write_rec_direct = [&](u32 g, u32 len, u32 n_live, u64 hash, const u8* data, size_t padded_len) {
+        if (!write_exact(fp, data, padded_len)) {
+            fprintf(stderr, "ncx_stream_pack: write error at g=%u\n", g);
+            std::exit(2);
+        }
+        x2::Entry& e = T[g];
+        memset(&e, 0, sizeof(e));
+        e.offset = cur_off;
+        e.length = len;
+        e.g = g;
+        e.hash = hash;
+        e.n_live = n_live;
+        e.rec_kind = x2::REC_COMPACT;
+        e.state = x2::ENTRY_DONE;
+        cur_off += padded_len;
+        total_rec_bytes += len;
+        next_write_g++;
+    };
+
     auto flush_contiguous = [&]() {
         while (true) {
             auto it = pending.find(next_write_g);
             if (it == pending.end()) break;
-            EncodedRec& er = it->second;
-            if (!write_exact(fp, er.bytes.data(), er.bytes.size())) {
-                fprintf(stderr, "ncx_stream_pack: write error at g=%u\n", er.g);
+            SpoolRef sr = it->second;
+            if (copy_buf.size() < sr.padded_len) copy_buf.resize(sr.padded_len);
+            if (fseeko(spool_fp, (off_t)sr.spool_off, SEEK_SET) != 0 ||
+                !read_exact(spool_fp, copy_buf.data(), sr.padded_len)) {
+                fprintf(stderr, "ncx_stream_pack: spool read error at g=%u\n", sr.g);
                 std::exit(2);
             }
-            x2::Entry& e = T[er.g];
-            memset(&e, 0, sizeof(e));
-            e.offset = cur_off;
-            e.length = er.len;
-            e.g = er.g;
-            e.hash = er.hash;
-            e.n_live = er.n_live;
-            e.rec_kind = x2::REC_COMPACT;
-            e.state = x2::ENTRY_DONE;
-            cur_off += er.bytes.size();
-            total_rec_bytes += er.len;
+            write_rec_direct(sr.g, sr.len, sr.n_live, sr.hash, copy_buf.data(), sr.padded_len);
             pending.erase(it);
-            next_write_g++;
+        }
+        if (pending.empty() && spool_fp) {
+            fclose(spool_fp);
+            spool_fp = nullptr;
+            spool_end = 0;
+            remove(spool_path.c_str());
         }
     };
 
@@ -204,13 +234,31 @@ int main(int argc, char** argv) {
         for (auto& w : workers) w.join();
 
         for (int i = 0; i < n; ++i) {
-            u32 g = b_enc[(size_t)i].g;
-            pending.emplace(g, std::move(b_enc[(size_t)i]));
+            EncodedRec& er = b_enc[(size_t)i];
+            if (er.g == next_write_g) {
+                write_rec_direct(er.g, er.len, er.n_live, er.hash, er.bytes.data(), er.bytes.size());
+                flush_contiguous();
+            } else {
+                if (!spool_fp) {
+                    spool_fp = fopen(spool_path.c_str(), "w+b");
+                    if (!spool_fp) { perror("fopen spool"); return 1; }
+                    spool_end = 0;
+                }
+                if (fseeko(spool_fp, (off_t)spool_end, SEEK_SET) != 0 ||
+                    !write_exact(spool_fp, er.bytes.data(), er.bytes.size())) {
+                    fprintf(stderr, "ncx_stream_pack: spool write error at g=%u\n", er.g);
+                    return 1;
+                }
+                SpoolRef sr{er.g, er.len, er.n_live, er.hash, spool_end, (u32)er.bytes.size()};
+                spool_end += er.bytes.size();
+                pending.emplace(er.g, sr);
+            }
+            er.bytes.clear();
         }
         flush_contiguous();
         received += (u64)n;
         if ((received % 256) == 0 || received == n_rec) {
-            fprintf(stderr, "ncx_stream_pack: %llu / %llu encoded (written %u, buffered %zu, %.2f GB)\n",
+            fprintf(stderr, "ncx_stream_pack: %llu / %llu encoded (written %u, spooled %zu, %.2f GB)\n",
                     (unsigned long long)received, (unsigned long long)n_rec,
                     next_write_g, pending.size(), (double)cur_off / 1e9);
             fflush(stderr);

@@ -403,7 +403,9 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
 
     io.gemm_order = 1;
     io.io_graded = true;
-    io.host_keep_ram_gb = std::max(cfg.core.ingest_keep_ram_gb, ram_reserve_hard_gib);
+    // Keep 1.5 GiB OS margin during ingest (Engine::ingest self-grades reader buffers down to ~0.23 GiB and borrows
+    // arena RAM via borrow_ram(), so 3.0 GiB needlessly throttled/blocked 100K+ prefill when desktop took 1 GiB).
+    io.host_keep_ram_gb = std::min(cfg.core.ingest_keep_ram_gb, 1.5);
 
     gpu::init();
     if (eo.verbose) {
@@ -449,6 +451,9 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     cpu.reset(new CpuExperts(c, target_threads, cfg.core.thread_placement));
     cpu->set_pool_tuning(true, false);
     phys_cores_used = cpu->active_threads();
+    // Use up to 8 physical cores for prefill RAM/ncxmodel compact->canonical unpacking (cuts GPU idle time in half)
+    io.host_threads = std::max(2, std::min(8, hard_threads));
+    io.host_inflight = std::max(io.host_inflight, 8);
     if (eo.verbose) {
         server_log("cpu experts (%s): %s", cpu->kernel_name(), cpu->placement().c_str());
         server_log("cpu guardrails: %d / %d physical cores (%.0f%%; hard %d%%=%d, soft %d%%=%d)",
@@ -597,7 +602,6 @@ void Runtime::enforce_resource_guardrails() {
                 server_log("guardrail [RAM HARD]: MemAvailable=%.2f GiB < %.1f GiB floor — evicted %zu non-root RAM checkpoints",
                            avail_gib, ram_reserve_hard_gib, ev);
             }
-            io.host_keep_ram_gb = std::max(io.host_keep_ram_gb, ram_reserve_hard_gib);
         } else if (avail_gib < ram_reserve_soft_gib && radix.stateful_node_count() > 1) {
             std::string spill_note;
             if (eng && radix.opts.disk_spillover) {
@@ -863,14 +867,19 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                                     feed.begin() + (ptrdiff_t)end_idx);
                 return true;
             }
+            server_log("prefill: layer-major ingest returned %d/%d (%s) — falling back to token prefill",
+                       got, n_chunk, is.no_room.empty() ? "unknown reason" : is.no_room.c_str());
         } else if (n_chunk >= ingest_min && !allow_ingest) {
-            server_log("guardrail [RAM HARD]: MemAvailable=%.2f GiB < %.1f GiB floor — skipping layer-major ingest, using low-RAM token prefill",
-                       mem_avail_gib, ram_reserve_hard_gib);
+            server_log("guardrail [RAM OOM]: MemAvailable=%.2f GiB < %.2f GiB critical floor — skipping layer-major ingest, using low-RAM token prefill",
+                       mem_avail_gib, ingest_min_avail_gib);
         }
         std::vector<f32> df_tap_tmp;
         for (size_t i = begin_idx; i < end_idx; ++i) {
-            if (((i - begin_idx) & 3) == 0 && ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled()))) {
-                return false;
+            if (((i - begin_idx) & 3) == 0) {
+                if (on_prefill_progress) on_prefill_progress((int)(i - begin_idx), n_chunk);
+                if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
+                    return false;
+                }
             }
             eng->step(feed[i], false);
             if (dflash && eng->dflash_taps_dev()) {

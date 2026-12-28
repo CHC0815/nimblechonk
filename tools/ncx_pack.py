@@ -155,8 +155,18 @@ def stream_hf_and_pack(
     n_exp = 512
     print(f"[ncx_pack] detected {len(trunk_slots)} trunk MoE ordinals + MTP={has_mtp} => {n_ord * n_exp} experts")
 
-    # Group shards in order
-    shards = sorted(set(wm.values()))
+    # Sort shards by lowest expert g first so contiguous writes flush early and minimize spool space
+    shard_min_g: Dict[str, int] = {}
+    for k, sh in wm.items():
+        m = EXP_RE.match(k)
+        if not m:
+            shard_min_g.setdefault(sh, 1 << 30)
+            continue
+        ord_i = slot_to_ord[int(m.group(2))] if m.group(2) is not None else mtp_ord
+        g = ord_i * n_exp + int(m.group(3))
+        if sh not in shard_min_g or g < shard_min_g[sh]:
+            shard_min_g[sh] = g
+    shards = sorted(set(wm.values()), key=lambda sh: (shard_min_g.get(sh, 1 << 30), sh))
     ef2_out = out_dir / "experts2.ncx"
     cmd = [
         str(packer_bin),
