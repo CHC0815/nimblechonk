@@ -1261,7 +1261,7 @@ struct Tiers::Impl {
             std::vector<std::thread> th;
             const int nt = (int)std::min<size_t>(8, std::max<size_t>(1, nchunks));
             if (!err.load()) {
-                for (int t = 1; t < nt; t++) th.emplace_back(job);
+                for (int t = 1; t < nt; t++) th.emplace_back([&] { nc_platform_unpin_thread(); job(); });
                 job();
                 for (auto& t : th) t.join();
             }
@@ -1340,7 +1340,7 @@ struct Tiers::Impl {
             };
             std::vector<std::thread> th;
             const int nt = (int)std::min<size_t>(8, std::max<size_t>(1, nchunks));
-            for (int t = 1; t < nt; t++) th.emplace_back(job);
+            for (int t = 1; t < nt; t++) th.emplace_back([&] { nc_platform_unpin_thread(); job(); });
             job();
             for (auto& t : th) t.join();
             for (size_t p = 0; p < stage_total; p += 4096) stage_mem[p] = 0;
@@ -1896,7 +1896,7 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     set_promote_stream(opt.promote_stream);
     if (opt.verbose && !I.xf_status.empty()) fprintf(stderr, "tiers: %s\n", I.xf_status.c_str());
     if (opt.verbose && !I.xf2_status.empty()) fprintf(stderr, "tiers: %s\n", I.xf2_status.c_str());
-    for (int t = 0; t < opt.io_threads; t++) I.threads.emplace_back([this] { im->worker(); });
+    for (int t = 0; t < opt.io_threads; t++) I.threads.emplace_back([this] { nc_platform_unpin_thread(); im->worker(); });
 
     // ---- usage statistics (needs the I/O path: the identity of the checkpoint includes a content hash)
     if (!opt.usage_path.empty() || !opt.topics_path.empty()) {

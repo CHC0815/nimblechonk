@@ -71,6 +71,7 @@ struct ExpertReader::Impl {
     HANDLE host_ev = nullptr;                  // auto-reset: a host run completed (wakes wait_any)
     int n_host = 0;                            // host runs in flight
     void worker() {
+        nc_platform_unpin_thread();
         for (;;) {
             std::pair<int, int> t;
             bool keep;

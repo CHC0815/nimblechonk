@@ -390,6 +390,7 @@ struct Prefill::Impl {
         if (!kick) return;
         io_quit = false;
         iot = std::thread([this, set, ctx] {
+            nc_platform_unpin_thread();
             if (set(ctx)) die("prefill: the I/O thread cannot use the CUDA context");
             std::unique_lock<std::mutex> lk(rmu);
             while (!io_quit) {
@@ -964,6 +965,7 @@ void Prefill::Impl::run(const Request& rq) {
                     std::vector<std::thread> th;
                     for (int t = 0; t < nt; t++)
                         th.emplace_back([&, t] {
+                            nc_platform_unpin_thread();
                             for (int i = r0 + t; i < r0 + mr; i += nt) {
                                 memcpy(lg_host.data() + (size_t)i * E, lgk + (size_t)(i - r0) * E, (size_t)E * 4);
                                 route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
@@ -1054,6 +1056,7 @@ void Prefill::Impl::run(const Request& rq) {
                 std::vector<std::thread> th;
                 for (int t = 0; t < nt; t++)
                     th.emplace_back([&, t] {
+                        nc_platform_unpin_thread();
                         for (int i = t; i < Ts; i += nt)
                             route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
                                        w_host.data() + (size_t)i * K);

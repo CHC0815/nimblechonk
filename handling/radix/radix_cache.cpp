@@ -401,6 +401,10 @@ bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
     for (auto& e : disk_entries_) {
         if (e.prefix_hash == hash && e.ids == kv_ids) {
             e.last_used = ++disk_clock_;
+            if (last_conv.eos) {
+                e.has_conv = true;
+                e.conv = last_conv;
+            }
             save_disk_index();
             return true;
         }
@@ -434,6 +438,10 @@ bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
     ne.ids = kv_ids;
     ne.bytes = sst.file_bytes;
     ne.last_used = ++disk_clock_;
+    if (last_conv.eos) {
+        ne.has_conv = true;
+        ne.conv = last_conv;
+    }
     disk_used_bytes_ += ne.bytes;
     disk_entries_.push_back(std::move(ne));
     enforce_disk_budget();
@@ -511,26 +519,32 @@ void RadixCache::clear(Engine* eng, DFlash2Gen* dflash) {
     last_conv.eos = false;
 }
 
-bool RadixCache::extends_last_conv(const Engine& eng, const std::vector<ChatMessage>& msgs,
-                                   const std::string& effort, const std::string& tools_json) const {
-    if (!opts.enabled || !opts.msg_continue) return false;
-    const size_t n = last_conv.msgs.size();
-    if (!last_conv.eos || kv_ids.empty() || (int)kv_ids.size() != eng.pos()) return false;
-    if (effort != last_conv.effort || tools_json != last_conv.tools_json) return false;
+static bool conv_matches_prefix(const SavedConv& sc, const std::vector<ChatMessage>& msgs,
+                                const std::string& effort, const std::string& tools_json) {
+    const size_t n = sc.msgs.size();
+    if (!sc.eos) return false;
+    if (effort != sc.effort || tools_json != sc.tools_json) return false;
     if (msgs.size() < n + 2) return false;
     for (size_t i = 0; i < n; ++i) {
-        if (msgs[i].role != last_conv.msgs[i].role) return false;
-        if (strip_space(msgs[i].content) != strip_space(last_conv.msgs[i].content)) return false;
-        if (!same_tool_calls(msgs[i].tool_calls, last_conv.msgs[i].tool_calls)) return false;
+        if (msgs[i].role != sc.msgs[i].role) return false;
+        if (strip_space(msgs[i].content) != strip_space(sc.msgs[i].content)) return false;
+        if (!same_tool_calls(msgs[i].tool_calls, sc.msgs[i].tool_calls)) return false;
     }
     const ChatMessage& am = msgs[n];
     if (am.role != "assistant") return false;
-    if (strip_space(am.content) != strip_space(last_conv.content)) return false;
-    if (!same_tool_calls(am.tool_calls, last_conv.calls)) return false;
-    if (!am.reasoning.empty() && am.reasoning != last_conv.reasoning) return false;
+    if (strip_space(am.content) != strip_space(sc.content)) return false;
+    if (!same_tool_calls(am.tool_calls, sc.calls)) return false;
+    if (!am.reasoning.empty() && am.reasoning != sc.reasoning) return false;
     const std::string& next_role = msgs[n + 1].role;
-    if (next_role != "user" && !(next_role == "tool" && !last_conv.calls.empty())) return false;
+    if (next_role != "user" && !(next_role == "tool" && !sc.calls.empty())) return false;
     return true;
+}
+
+bool RadixCache::extends_last_conv(const Engine& eng, const std::vector<ChatMessage>& msgs,
+                                   const std::string& effort, const std::string& tools_json) const {
+    if (!opts.enabled || !opts.msg_continue) return false;
+    if (kv_ids.empty() || (int)kv_ids.size() != eng.pos()) return false;
+    return conv_matches_prefix(last_conv, msgs, effort, tools_json);
 }
 
 void RadixCache::save_checkpoint(Engine& eng, const std::string& preferred_label) {
@@ -686,7 +700,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
                                           std::string& mode_out) {
     turn_seq++;
     std::vector<int> ids;
-    // Tier 1: Message-level continuation
+    // Tier 1: Live message-level continuation
     if (extends_last_conv(eng, msgs, effort, tools_json)) {
         ids = kv_ids;
         ids.push_back(eos_id);
@@ -694,10 +708,68 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
         common_out = kv_ids.size();
         mode_out = "msg-continue";
         last_mode = mode_out;
-    } else {
-        ids = build_prompt(tok, msgs, effort, tools_json);
-        common_out = resolve_prefix_ids(eng, dflash, ids, true, mode_out);
+        last_conv.eos = false;
+        return ids;
     }
+
+    // Tier 1.5: NVMe message-level continuation (restores a spilled long conversation across side-requests
+    // even when msg-continue kept raw [THINK] tokens that build_prompt would strip!)
+    if (opts.enabled && opts.msg_continue && opts.disk_spillover && !disk_dir_.empty() &&
+        !disk_entries_.empty() && ck_) {
+        int best_disk = -1;
+        size_t best_dlen = 0;
+        for (size_t i = 0; i < disk_entries_.size(); ++i) {
+            const auto& de = disk_entries_[i];
+            if (!de.has_conv || de.ids.empty() || de.ids.size() > (size_t)eng.options().max_ctx) continue;
+            if (de.ids.size() > best_dlen && conv_matches_prefix(de.conv, msgs, effort, tools_json)) {
+                best_dlen = de.ids.size();
+                best_disk = (int)i;
+            }
+        }
+        if (best_disk >= 0) {
+            const u64 target_hash = disk_entries_[(size_t)best_disk].prefix_hash;
+            if ((int)kv_ids.size() >= opts.disk_min_tokens && (int)kv_ids.size() == eng.pos()) {
+                spill_live_to_disk(eng);
+            }
+            int idx = -1;
+            for (size_t i = 0; i < disk_entries_.size(); ++i) {
+                if (disk_entries_[i].prefix_hash == target_hash) { idx = (int)i; break; }
+            }
+            if (idx >= 0) {
+                SessionLoadOpts lopt;
+                lopt.unbuffered = true;
+                lopt.verify_first = true;
+                lopt.vocab = eng.cfg().vocab;
+                SessionMeta meta;
+                SessionStats lst{};
+                std::string err;
+                const int ho0 = eng.kv_stats().handovers;
+                std::string p = entry_path(target_hash);
+                if (session_load(p, ensure_identity(), eng.gdp_cores(), eng.attn_cores(), &meta, &err, lopt, &lst)) {
+                    eng.restore_pos(meta.pos);
+                    if (dflash) dflash->reset();
+                    if (eng.kv_stats().handovers == ho0) eng.regrow_slab();
+                    kv_ids = disk_entries_[(size_t)idx].ids;
+                    const size_t first_tail = disk_entries_[(size_t)idx].conv.msgs.size() + 1;
+                    disk_entries_[(size_t)idx].last_used = ++disk_clock_;
+                    disk_hits_++;
+                    save_disk_index();
+                    save_checkpoint(eng, "nvme-" + std::to_string(turn_seq));
+                    ids = kv_ids;
+                    ids.push_back(eos_id);
+                    render_messages_tail(tok, msgs, first_tail, ids);
+                    common_out = kv_ids.size();
+                    mode_out = "nvme-msg-continue";
+                    last_mode = mode_out;
+                    last_conv.eos = false;
+                    return ids;
+                }
+            }
+        }
+    }
+
+    ids = build_prompt(tok, msgs, effort, tools_json);
+    common_out = resolve_prefix_ids(eng, dflash, ids, true, mode_out);
     last_conv.eos = false;
     return ids;
 }

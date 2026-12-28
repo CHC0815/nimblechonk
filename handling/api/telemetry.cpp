@@ -93,6 +93,10 @@ void Telemetry::record_request(const std::string& cid, const char* endpoint,
     live_decode_tps = 0.0;
     live_gen_tokens = 0;
     live_gen_s = 0.0;
+    live_prefill_done = 0;
+    live_prefill_total = 0;
+    live_prefill_s = 0.0;
+    live_prefill_tps = 0.0;
 
     last_decode_tps = gen_tps;
     last_prefill_tps = pre_tps;
@@ -148,8 +152,10 @@ std::string Telemetry::to_metrics_json() {
     s += buf;
 
     snprintf(buf, sizeof(buf),
-             "\"live\":{\"decode_tps\":%.2f,\"gen_tokens\":%d,\"gen_s\":%.3f},",
-             live_decode_tps, live_gen_tokens, live_gen_s);
+             "\"live\":{\"decode_tps\":%.2f,\"gen_tokens\":%d,\"gen_s\":%.3f,"
+             "\"prefill_done\":%d,\"prefill_total\":%d,\"prefill_s\":%.3f,\"prefill_tps\":%.1f},",
+             live_decode_tps, live_gen_tokens, live_gen_s,
+             live_prefill_done, live_prefill_total, live_prefill_s, live_prefill_tps);
     s += buf;
 
     snprintf(buf, sizeof(buf),

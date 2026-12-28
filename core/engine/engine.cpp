@@ -3919,7 +3919,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     std::unique_ptr<prefill::Prefill> pf;
     // SSD reader (IngestOptions::io_graded). The levels differ only in the host reader (reads in flight, pinned buffers,
     // records per buffer); the plan's VRAM and what the pass computes do not depend on them.
-    static const int kLevels[4][3] = {{16, 48, 4}, {16, 32, 4}, {8, 12, 4}, {4, 8, 2}};
+    static const int kLevels[5][3] = {{16, 48, 4}, {16, 32, 4}, {8, 12, 4}, {4, 8, 2}, {2, 4, 1}};
     const bool io_default = o.io_inflight == kLevels[0][0] && o.io_buffers == kLevels[0][1] && o.io_run_records == kLevels[0][2];
     const bool graded = o.io_graded && io_default;
     st.io_inflight = o.io_inflight;
@@ -3931,7 +3931,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     // reads no record and allocates nothing) until one leaves keep_ram_gb of the RAM available av (and, with commit, the
     // commit margin); false when none does (then p is the plan of the smallest reader)
     auto select_level = [&](double av, bool commit, double cm) {
-        for (int l = 0; l < 4; l++) {
+        for (int l = 0; l < 5; l++) {
             po.io_inflight = kLevels[l][0];
             po.io_buffers = kLevels[l][1];
             po.io_run_records = kLevels[l][2];
@@ -3955,6 +3955,10 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
             // the RAM part of the host check at every planning round, before any slab shrink of the round
             const double av = ram_avail();
             if (!select_level(av, false, 0.0)) {
+                if (o.segment == 0 && T > 4096) {
+                    T = std::max(4096, T / 2);
+                    continue;
+                }
                 st.host_planned = host_need(p);
                 st.ram_avail_gb = av;
                 const bool shrunk = slab_slots() < st.slab_before;

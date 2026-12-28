@@ -60,6 +60,10 @@ struct Telemetry {
     double live_decode_tps = 0.0;
     int live_gen_tokens = 0;
     double live_gen_s = 0.0;
+    int live_prefill_done = 0;
+    int live_prefill_total = 0;
+    double live_prefill_s = 0.0;
+    double live_prefill_tps = 0.0;
 
     double last_decode_tps = 0.0;
     double last_prefill_tps = 0.0;

@@ -225,7 +225,7 @@ class Pipe {
     // ---- writer
     void start_writer(long long fail_after) {
         fail_after_ = fail_after;
-        th_ = std::thread([this] { write_loop(); });
+        th_ = std::thread([this] { nc_platform_unpin_thread(); write_loop(); });
     }
     u8* reserve(size_t n) {                            // room for a record of n <= max_record bytes; nullptr after an error
         if (fill_ + n > cap_ && !hand_over(false)) return nullptr;
@@ -249,7 +249,7 @@ class Pipe {
     // ---- reader
     void start_reader(std::vector<Rec> recs) {
         recs_ = std::move(recs);
-        th_ = std::thread([this] { read_loop(); });
+        th_ = std::thread([this] { nc_platform_unpin_thread(); read_loop(); });
     }
     const u8* next(size_t* n, std::string* err) {     // the next record; nullptr on a read error
         std::unique_lock<std::mutex> lk(mu_);

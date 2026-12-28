@@ -2029,16 +2029,31 @@ table.dt tbody tr:hover td { background: rgba(255,255,255,0.02); color: var(--fg
     const lastPreS = num(last.prefill_s, 0);
     const lastCacheMode = last.cache_mode || "";
     const bestPreTps = num(best.prefill_tps, 0);
+    const livePreDone = num(live.prefill_done, 0);
+    const livePreTot = num(live.prefill_total, 0);
+    const livePreS = num(live.prefill_s, 0);
+    const livePreTps = num(live.prefill_tps, 0);
 
-    $("pre-val").textContent = lastPreTps > 0 ? lastPreTps.toFixed(0) : "—";
+    const shownPreTps = isPre && livePreTps > 0 ? livePreTps : lastPreTps;
+    $("pre-val").textContent = shownPreTps > 0 ? shownPreTps.toFixed(0) : (isPre ? "…" : "—");
     $("pre-fig").classList.toggle("active", isPre);
-    $("pre-tag").textContent = isPre ? "reading prompt..." : (lastCacheMode ? shortMode(lastCacheMode) : "last prompt");
+    const prePct = livePreTot > 0 ? clampPct((100 * livePreDone) / livePreTot) : 0;
+    $("pre-tag").textContent = isPre
+      ? (livePreTot > 0 ? `prefilling ${prePct.toFixed(0)}%` : "prefilling...")
+      : (lastCacheMode ? shortMode(lastCacheMode) : "last prompt");
     $("pre-tag").className = "kmeta" + (isPre ? " pre-on" : "");
     const cachedPct = lastPromptTok > 0 ? clampPct((100 * lastCachedTok) / lastPromptTok).toFixed(0) : "0";
-    $("pre-sub").innerHTML = lastPromptTok > 0
-      ? `<b>${fmtInt(lastPromptTok)}</b> tok in <b>${lastPreS.toFixed(2)}s</b> · <b>${cachedPct}%</b> cached (${escHtml(shortMode(lastCacheMode))})`
-      : `no prompts yet · best <b>${bestPreTps > 0 ? bestPreTps.toFixed(0) + " tok/s" : "—"}</b>`;
-    renderSpark("pre-chart", prefillHist, "#06b6d4", "grad-pre");
+    if (isPre && livePreTot > 0) {
+      const eta = livePreTps > 1 ? Math.max(0, (livePreTot - livePreDone) / livePreTps) : 0;
+      $("pre-sub").innerHTML = `<b>${fmtInt(livePreDone)}</b> / <b>${fmtInt(livePreTot)}</b> tok · <b>${livePreS.toFixed(1)}s</b>${eta > 0 ? ` · ETA <b>${eta.toFixed(0)}s</b>` : ""}`;
+    } else {
+      $("pre-sub").innerHTML = lastPromptTok > 0
+        ? `<b>${fmtInt(lastPromptTok)}</b> tok in <b>${lastPreS.toFixed(2)}s</b> · <b>${cachedPct}%</b> cached (${escHtml(shortMode(lastCacheMode))})`
+        : `no prompts yet · best <b>${bestPreTps > 0 ? bestPreTps.toFixed(0) + " tok/s" : "—"}</b>`;
+    }
+    const preSeries = prefillHist.slice();
+    if (isPre && livePreTps > 0) preSeries.push(livePreTps);
+    renderSpark("pre-chart", preSeries, "#06b6d4", "grad-pre");
 
     // Strata Matrix
     renderStrata(m.strata, t);

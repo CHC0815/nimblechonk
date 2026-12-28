@@ -199,6 +199,12 @@ struct IoUringEngine {
         std::lock_guard<std::mutex> lk(sq_mu);
         if (started) return;
         started = true;
+        // Temporarily unpin calling thread while initializing io_uring so kernel iou-wrk-* workers
+        // do not inherit a single-core engine affinity mask (C11).
+        cpu_set_t prev_set;
+        CPU_ZERO(&prev_set);
+        bool had_aff = (pthread_getaffinity_np(pthread_self(), sizeof(prev_set), &prev_set) == 0);
+        nc_platform_unpin_thread();
         int rc = io_uring_queue_init(kQueueDepth, &ring, 0);
         if (rc == 0) {
             // Probe io_uring_enter with a NOP SQE: containers/seccomp may allow io_uring_setup
@@ -219,7 +225,8 @@ struct IoUringEngine {
             }
             if (enter_ok) {
                 ring_ok = true;
-                std::thread([this] { reaper(); }).detach();
+                std::thread([this] { nc_platform_unpin_thread(); reaper(); }).detach();
+                if (had_aff) pthread_setaffinity_np(pthread_self(), sizeof(prev_set), &prev_set);
                 return;
             }
             io_uring_queue_exit(&ring);
@@ -227,8 +234,9 @@ struct IoUringEngine {
         ring_ok = false;
         constexpr int kFallbackThreads = 8;
         for (int i = 0; i < kFallbackThreads; ++i) {
-            std::thread([this] { fallback_worker(); }).detach();
+            std::thread([this] { nc_platform_unpin_thread(); fallback_worker(); }).detach();
         }
+        if (had_aff) pthread_setaffinity_np(pthread_self(), sizeof(prev_set), &prev_set);
     }
 
     static void prep_op(struct io_uring_sqe* sqe, IoOp* op) {
@@ -694,6 +702,9 @@ BOOL GetProcessAffinityMask(HANDLE, DWORD_PTR* proc_mask, DWORD_PTR* sys_mask) {
     return TRUE;
 }
 
+static std::atomic<DWORD_PTR> g_initial_proc_mask{0};
+static std::atomic<DWORD_PTR> g_engine_pin_mask{0};
+
 DWORD_PTR SetThreadAffinityMask(HANDLE, DWORD_PTR mask) {
     if (!mask) return 0;
     cpu_set_t old_set;
@@ -702,11 +713,42 @@ DWORD_PTR SetThreadAffinityMask(HANDLE, DWORD_PTR mask) {
     if (pthread_getaffinity_np(pthread_self(), sizeof(old_set), &old_set) == 0) {
         for (int i = 0; i < 64; ++i) if (CPU_ISSET(i, &old_set)) old_mask |= (1ull << i);
     }
+    if (old_mask && (old_mask & (old_mask - 1)) != 0) {
+        DWORD_PTR expected = 0;
+        g_initial_proc_mask.compare_exchange_strong(expected, old_mask, std::memory_order_relaxed);
+    }
+    if ((mask & (mask - 1)) == 0 && old_mask && (old_mask & (old_mask - 1)) != 0) {
+        DWORD_PTR expected = 0;
+        g_engine_pin_mask.compare_exchange_strong(expected, mask, std::memory_order_relaxed);
+    }
     cpu_set_t set;
     CPU_ZERO(&set);
     for (int i = 0; i < 64; ++i) if ((mask >> i) & 1ull) CPU_SET(i, &set);
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     return old_mask ? old_mask : mask;
+}
+
+void nc_platform_unpin_thread() {
+    DWORD_PTR m = g_initial_proc_mask.load(std::memory_order_relaxed);
+    if (!m) {
+        DWORD_PTR sysm = 0;
+        GetProcessAffinityMask(GetCurrentProcess(), &m, &sysm);
+        if (!m || (m & (m - 1)) == 0) m = sysm;
+    }
+    // Keep CPU 0 free for OS/GPU IRQs and keep the engine's pinned core free for CUDA dispatch
+    if (__builtin_popcountll((unsigned long long)m) >= 4) {
+        DWORD_PTR filtered = m & ~1ull;
+        DWORD_PTR eng = g_engine_pin_mask.load(std::memory_order_relaxed);
+        if (eng && __builtin_popcountll((unsigned long long)(filtered & ~eng)) >= 2) {
+            filtered &= ~eng;
+        }
+        if (filtered) m = filtered;
+    }
+    if (!m) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < 64; ++i) if ((m >> i) & 1ull) CPU_SET(i, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 BOOL SetThreadPriority(HANDLE, int) { return TRUE; }
 

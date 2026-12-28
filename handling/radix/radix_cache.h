@@ -32,13 +32,6 @@ struct RadixOptions {
     int disk_min_tokens = 1024;
 };
 
-struct DiskRadixEntry {
-    u64 prefix_hash = 0;
-    std::vector<int> ids;
-    u64 bytes = 0;
-    u64 last_used = 0;
-};
-
 struct SavedConv {
     std::vector<ChatMessage> msgs;
     std::string effort;
@@ -47,6 +40,15 @@ struct SavedConv {
     std::string reasoning;
     std::vector<ToolCall> calls;
     bool eos = false;
+};
+
+struct DiskRadixEntry {
+    u64 prefix_hash = 0;
+    std::vector<int> ids;
+    u64 bytes = 0;
+    u64 last_used = 0;
+    bool has_conv = false;
+    SavedConv conv;
 };
 
 struct RadixNode {

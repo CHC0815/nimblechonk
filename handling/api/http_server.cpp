@@ -409,9 +409,9 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
 
     io.gemm_order = 1;
     io.io_graded = true;
-    // Keep 1.5 GiB OS margin during ingest (Engine::ingest self-grades reader buffers down to ~0.23 GiB and borrows
-    // arena RAM via borrow_ram(), so 3.0 GiB needlessly throttled/blocked 100K+ prefill when desktop took 1 GiB).
-    io.host_keep_ram_gb = std::min(cfg.core.ingest_keep_ram_gb, 1.5);
+    // Keep 0.75 GiB OS margin during ingest (Engine::ingest self-grades reader buffers down to ~14 MiB and shrinks
+    // segment size if needed, preventing catastrophic silent fallback to 20 tok/s token-by-token prefill!).
+    io.host_keep_ram_gb = std::min(cfg.core.ingest_keep_ram_gb, 0.75);
 
     gpu::init();
     if (eo.verbose) {
@@ -468,14 +468,16 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                    cpu_hard_cap_pct, hard_threads, cpu_soft_cap_pct, soft_threads);
     }
 
-    // TierOptions with hard RAM limit cap (default 24 GiB) and SOFT OS MemAvailable reserve (default 4.0 GiB)
-    // Leaving ram_reserve_soft_gib free at startup keeps desktop/browser spikes above the 3.0 GiB hard floor.
+    // TierOptions with hard RAM limit cap (default 24 GiB) and SOFT OS MemAvailable reserve (default 4.0 GiB).
+    // When kv_host_kv is enabled, reserve an extra 1.5 GiB for long-context host-mapped FP8 K/V + prefill reader buffers
+    // so 200K+ sessions keep MemAvailable comfortably above the 3.0 GiB hard guardrail!
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     GlobalMemoryStatusEx(&ms);
     const double gib = 1024.0 * 1024.0 * 1024.0;
     const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
-    double avail_ram = std::max(0.0, (double)ms.ullAvailPhys - ram_reserve_soft_gib * gib);
+    const double extra_host_kv_gib = cfg.memory.kv_host_kv ? 1.5 : 0.0;
+    double avail_ram = std::max(0.0, (double)ms.ullAvailPhys - (ram_reserve_soft_gib + extra_host_kv_gib) * gib);
     double ram = (ram_limit_gib > 0.0)
                      ? std::min(ram_limit_gib * gib, avail_ram)
                      : avail_ram;
@@ -832,6 +834,10 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         tele->live_gen_tokens = 0;
         tele->live_gen_s = 0.0;
         tele->live_decode_tps = 0.0;
+        tele->live_prefill_done = 0;
+        tele->live_prefill_total = (int)feed.size();
+        tele->live_prefill_s = 0.0;
+        tele->live_prefill_tps = 0.0;
     }
 
     Sampler smp(sp);
@@ -843,18 +849,34 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tp;
 
     size_t first = 0;
-    // Critical OOM RAM guardrail: Engine::ingest already shrinks its own reader buffers (~0.23 GB) and borrows
-    // temporary RAM from the arena via borrow_ram(), so only disable layer-major prefill under severe OS pressure (< 1.25 GiB).
+    // Critical OOM RAM guardrail: Engine::ingest self-grades down to a ~14 MiB reader and shrinks segments,
+    // so only skip layer-major prefill under extreme OS OOM pressure (< 0.75 GiB MemAvailable).
     const double mem_avail_gib = nc_platform_mem_available_gib();
-    const double ingest_min_avail_gib = std::min(1.25, ram_reserve_hard_gib);
+    const double ingest_min_avail_gib = std::min(0.75, ram_reserve_hard_gib);
     const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ingest_min_avail_gib);
 
     auto prefill_chunk = [&](size_t begin_idx, size_t end_idx) -> bool {
         if (end_idx <= begin_idx) return true;
         int n_chunk = (int)(end_idx - begin_idx);
+        auto emit_prog = [&](int done_in_chunk, int /*tot_in_chunk*/) {
+            int done_total = (int)begin_idx + done_in_chunk;
+            int grand_total = (int)feed.size();
+            if (tele) {
+                double dt = tp.sec();
+                double ptps = (dt > 0.05 && done_total > 0) ? (double)done_total / dt : 0.0;
+                std::lock_guard<std::mutex> lk(tele->mu);
+                tele->live_prefill_done = done_total;
+                tele->live_prefill_total = grand_total;
+                tele->live_prefill_s = dt;
+                tele->live_prefill_tps = ptps;
+                tele->ram_avail_gib = nc_platform_mem_available_gib();
+                tele->vram_free_gb = (double)gpu::mem_free() / 1e9;
+            }
+            if (on_prefill_progress) on_prefill_progress(done_total, grand_total);
+        };
         if (n_chunk >= ingest_min && allow_ingest) {
             IngestOptions io_run = io;
-            if (on_prefill_progress) io_run.progress = on_prefill_progress;
+            io_run.progress = emit_prog;
             io_run.cancel = [&]() -> bool {
                 if (stop_flag && stop_flag->load()) return true;
                 if (is_cancelled && is_cancelled()) return true;
@@ -867,7 +889,23 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 if (dflash) dflash->reset();
                 return false;
             }
+            if (got != n_chunk && n_chunk >= 256) {
+                // Retry once with compact segment + low host RAM floor before EVER falling back to 20 tok/s token prefill!
+                server_log("prefill: ingest attempt 1 returned %d/%d (%s) — retrying compact layer-major pass",
+                           got, n_chunk, is.note.empty() ? "unknown reason" : is.note.c_str());
+                IngestOptions io_low = io_run;
+                io_low.host_keep_ram_gb = 0.35;
+                io_low.segment = std::min(n_chunk, 8192);
+                is = IngestStats{};
+                got = eng->ingest(feed.data() + begin_idx, n_chunk, io_low, &is);
+                if (io_low.cancel()) {
+                    radix.kv_ids.clear();
+                    if (dflash) dflash->reset();
+                    return false;
+                }
+            }
             if (got == n_chunk) {
+                emit_prog(n_chunk, n_chunk);
                 radix.kv_ids.insert(radix.kv_ids.end(),
                                     feed.begin() + (ptrdiff_t)begin_idx,
                                     feed.begin() + (ptrdiff_t)end_idx);
@@ -881,11 +919,9 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         }
         std::vector<f32> df_tap_tmp;
         for (size_t i = begin_idx; i < end_idx; ++i) {
-            if (((i - begin_idx) & 3) == 0) {
-                if (on_prefill_progress) on_prefill_progress((int)(i - begin_idx), n_chunk);
-                if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
-                    return false;
-                }
+            emit_prog((int)(i - begin_idx), n_chunk);
+            if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
+                return false;
             }
             eng->step(feed[i], false);
             if (dflash && eng->dflash_taps_dev()) {
@@ -1041,11 +1077,16 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         if (tele && (res.n_gen == 1 || (res.n_gen & 15) == 0)) {
             double dt = tg.sec();
             double ltps = dt > 0.0 ? (double)res.n_gen / dt : 0.0;
+            const auto st = tiers->stats();
             std::lock_guard<std::mutex> lk(tele->mu);
             tele->live_gen_tokens = res.n_gen;
             tele->live_gen_s = dt;
             tele->live_decode_tps = ltps;
             tele->live_tokens = (int)radix.kv_ids.size();
+            tele->vram_hits = st.hits_vram;
+            tele->ram_hits = st.hits_ram;
+            tele->misses = st.misses;
+            tele->ram_avail_gib = nc_platform_mem_available_gib();
         }
 
         bool keep_going = on_token(tok_id);
@@ -1338,12 +1379,14 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             long long created = (long long)time(nullptr);
 
             run_on_engine([&]() {
+                if (is_client_disconnected(cfd)) return;
                 rt.enforce_resource_guardrails();
                 {
                     std::lock_guard<std::mutex> lk(tele.mu);
                     tele.active_req_id = cid;
                 }
                 OutputParser parser(rt.tok);
+                if (is_client_disconnected(cfd)) return;
                 bool client_ok = true;
 
                 if (stream) {
@@ -1584,6 +1627,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             long long created = (long long)time(nullptr);
 
             run_on_engine([&]() {
+                if (is_client_disconnected(cfd)) return;
                 rt.enforce_resource_guardrails();
                 {
                     std::lock_guard<std::mutex> lk(tele.mu);
@@ -1715,8 +1759,8 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         close(cfd);
     };
 
-    // Bounded 4-thread HTTP worker pool (zero thread creation per client, clean shutdown join)
-    constexpr int kHttpWorkers = 4;
+    // Bounded 12-thread HTTP worker pool (unpinned off engine core C11 so /health, /api/stats, and UI never stall)
+    constexpr int kHttpWorkers = 12;
     std::mutex sock_mu;
     std::condition_variable sock_cv;
     std::deque<int> sock_q;
@@ -1726,6 +1770,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     http_workers.reserve(kHttpWorkers);
     for (int i = 0; i < kHttpWorkers; ++i) {
         http_workers.emplace_back([&]() {
+            nc_platform_unpin_thread();
             for (;;) {
                 int cfd = -1;
                 {
@@ -1743,6 +1788,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     struct timeval tv{1, 0};
     setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     std::thread accept_thr([&]() {
+        nc_platform_unpin_thread();
         while (!stop_flag.load()) {
             int cfd = accept(srv, nullptr, nullptr);
             if (cfd < 0) continue;
