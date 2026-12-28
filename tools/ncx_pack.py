@@ -324,6 +324,11 @@ nimblechonk serve
 
 
 def main():
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description="Pack a Mistral 5 Nano MXFP4 model into NimbleChonkXModel (.ncxmodel)")
     ap.add_argument("--local-dir", default="", help="Existing local safetensors checkpoint directory")
     ap.add_argument("--existing-experts2", default="", help="Reuse an already-built experts2.ncx")

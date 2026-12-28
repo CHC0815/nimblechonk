@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
         flush_contiguous();
         received += (u64)n;
         if ((received % 256) == 0 || received == n_rec) {
-            fprintf(stderr, "\rncx_stream_pack: %llu / %llu encoded (written %u, buffered %zu, %.2f GB)   ",
+            fprintf(stderr, "ncx_stream_pack: %llu / %llu encoded (written %u, buffered %zu, %.2f GB)\n",
                     (unsigned long long)received, (unsigned long long)n_rec,
                     next_write_g, pending.size(), (double)cur_off / 1e9);
             fflush(stderr);
