@@ -27,14 +27,16 @@ Hardware: **AMD Ryzen 9 9900X** (12C/24T, Zen 5 AVX-512), **NVIDIA RTX 5070 Ti 1
 
 ### Speed & Precision Highlights (Default Fastest Config Out of the Box)
 
-| Configuration / Workload | Expert Precision | Decode Speed | Prefill / Latency | Fast-Memory Footprint |
+| Configuration / Workload | Weights / Precision | Decode Speed | Prefill / Latency | Fast-Memory Footprint |
 |---|---|---:|---:|---|
-| **NimbleChonk Default** (`dense_fp8` + `MTP B=2` + `head2`) — **Math / Reasoning** | **Native MXFP4** (full quality) | **202.2 tok/s** *(193–202)* | **176.9 tok/s** short / **1,804 tok/s** 30K | 2,899 VRAM + 8,148 compact RAM (`77.1%` resident) |
-| **NimbleChonk Default** (`dense_fp8` + `MTP B=2` + `head2`) — **Code (C++20)** | **Native MXFP4** (full quality) | **157.8 tok/s** | **164.5 tok/s** | 67.9–70.6% VRAM hit rate |
-| **NimbleChonk Plain B=1** (`dense_fp8` + `head2`, no speculation) | **Native MXFP4** (full quality) | **161.4 tok/s** | `0.00` SSD misses/tok | 79.0% VRAM hit rate |
-| **NimbleChonk + DFlash2 B=4** (`--dflash`, Q8 `__dp4a` + CUDA Graphs) | **Native MXFP4** (full quality) | **145.3 tok/s** | **0.91 ms/round** draft (`2.11×` vs v0) | `cos=0.999997` GPU/CPU parity |
-| *Earlier Baseline* (BF16 dense + B=1, pre-optimization) | Native MXFP4 | *130.0 – 133.6 tok/s* | — | *2,735 VRAM + 7,683 RAM* |
+| **NimbleChonk Default** (`dense_fp8` + `MTP B=2` + `head2`) — **Math / Reasoning** | **Native MXFP4** experts + MXFP8 GDP + exact BF16 head | **202.2 tok/s** *(193–202)* | **176.9 tok/s** short / **1,804 tok/s** 30K | 2,899 VRAM + 8,148 compact RAM (`77.1%` resident) |
+| **NimbleChonk Default** (`dense_fp8` + `MTP B=2` + `head2`) — **Code (C++20)** | **Native MXFP4** experts + MXFP8 GDP + exact BF16 head | **157.8 tok/s** | **164.5 tok/s** | 67.9–70.6% VRAM hit rate |
+| **NimbleChonk Plain B=1** (`dense_fp8` + `head2`, no speculation) | **Native MXFP4** experts + MXFP8 GDP + exact BF16 head | **161.4 tok/s** | `0.00` SSD misses/tok | 79.0% VRAM hit rate |
+| **NimbleChonk + DFlash2 B=4** (`--dflash`, Q8 `__dp4a` + CUDA Graphs) | **Native MXFP4** experts + MXFP8 GDP/head + Q4 drafter | **145.3 tok/s** | **0.91 ms/round** draft (`2.11×` vs v0) | `cos=0.999997` GPU/CPU parity |
+| *Earlier Baseline* (BF16 dense + B=1, pre-optimization) | Native MXFP4 experts + BF16 GDP | *130.0 – 133.6 tok/s* | — | *2,735 VRAM + 7,683 RAM* |
 | *Standard `mmap` CPU/GPU Offload* (16 GB VRAM, 30 GiB RAM) | 2–3 bit requantized GGUF | *~5 – 35 tok/s* | Heavy page-cache thrash | Noticeable squared-ReLU quality loss |
+
+> **Precision note:** All 14,336 routed MoE experts (~90% of model weights) run in **full native MXFP4**, attention/shared weights stay native MXFP8, the output head is certified exact BF16 (`head2`), and KV cache is FP8 (`--kv fp32` for FP32). Default `dense_fp8` quantizes only the BF16 GDP mixer projections to MXFP8 (`--dense-fp8 off` keeps them bit-exact BF16; `NC_EXACT_W1=1` switches W1 activation dot products from 1-digit Q8 to exact 3-digit). Draft tokens from MTP / DFlash2 are always verified against the main model.
 
 ### Subsystem Benchmarks
 
