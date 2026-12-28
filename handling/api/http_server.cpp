@@ -468,19 +468,23 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                    cpu_hard_cap_pct, hard_threads, cpu_soft_cap_pct, soft_threads);
     }
 
-    // TierOptions with hard RAM limit cap (default 24 GiB) and SOFT OS MemAvailable reserve (default 4.0 GiB).
-    // When kv_host_kv is enabled, reserve an extra 1.5 GiB for long-context host-mapped FP8 K/V + prefill reader buffers
-    // so 200K+ sessions keep MemAvailable comfortably above the 3.0 GiB hard guardrail!
+    // TierOptions with hard RAM ceiling (default 0 = auto: total system RAM - 4 GiB) and SOFT OS MemAvailable reserve.
+    // Reserve +0.75 GiB headroom when kv_host_kv is enabled so long-context host-mapped FP8 K/V + prefill reader buffers
+    // keep MemAvailable cleanly above the 3.0 GiB hard floor.
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     GlobalMemoryStatusEx(&ms);
     const double gib = 1024.0 * 1024.0 * 1024.0;
+    const double total_ram_gib = (double)ms.ullTotalPhys / gib;
+    const double eff_ram_limit_gib = (ram_limit_gib > 0.0)
+                                         ? ram_limit_gib
+                                         : std::max(0.0, total_ram_gib - ram_reserve_soft_gib);
+    ram_limit_gib = eff_ram_limit_gib;
     const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
-    const double extra_host_kv_gib = cfg.memory.kv_host_kv ? 1.5 : 0.0;
-    double avail_ram = std::max(0.0, (double)ms.ullAvailPhys - (ram_reserve_soft_gib + extra_host_kv_gib) * gib);
-    double ram = (ram_limit_gib > 0.0)
-                     ? std::min(ram_limit_gib * gib, avail_ram)
-                     : avail_ram;
+    const double extra_host_kv_gib = cfg.memory.kv_host_kv ? 0.75 : 0.0;
+    const double avail_ram = std::max(0.0, (double)ms.ullAvailPhys - (ram_reserve_soft_gib + extra_host_kv_gib) * gib);
+    const double cap_ram = std::max(0.0, (eff_ram_limit_gib - extra_host_kv_gib) * gib);
+    double ram = std::min(cap_ram, avail_ram);
     ram -= (double)std::max(0, std::min(eo.emb_cache, c.vocab) - 5120) * (double)c.dim * 2.0;
     ram = std::max(0.0, ram);
 
@@ -876,7 +880,13 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         };
         if (n_chunk >= ingest_min && allow_ingest) {
             IngestOptions io_run = io;
-            io_run.progress = emit_prog;
+            // Engine::ingest reports (blocks_done, blocks_total); map to fractional tokens in this chunk!
+            io_run.progress = [&](int blocks_done, int blocks_total) {
+                int tok_in_chunk = (blocks_total > 0)
+                                       ? (int)((int64_t)n_chunk * (int64_t)blocks_done / (int64_t)blocks_total)
+                                       : 0;
+                emit_prog(tok_in_chunk, n_chunk);
+            };
             io_run.cancel = [&]() -> bool {
                 if (stop_flag && stop_flag->load()) return true;
                 if (is_cancelled && is_cancelled()) return true;

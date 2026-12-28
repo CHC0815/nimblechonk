@@ -18,7 +18,7 @@ struct NimbleConfig {
 
     // [memory]
     struct {
-        double ram_limit_gib = 24.0;         // Hard ceiling on expert RAM arena (default 24 GiB)
+        double ram_limit_gib = 0.0;          // 0 = auto (total system RAM - ram_reserve_soft_gib, i.e. total - 4 GiB); >0 = explicit GiB cap
         double ram_reserve_hard_gib = 3.0;   // HARD floor: always keep >= 3.0 GiB MemAvailable free
         double ram_reserve_soft_gib = 4.0;   // SOFT target: evict RAM radix checkpoints when MemAvailable dips below
         double vram_reserve_hard_mb = 300.0; // HARD NVML floor (EngineOptions::vram_floor): >= 300 MiB free on GPU
