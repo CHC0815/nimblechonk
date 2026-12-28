@@ -301,8 +301,10 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         lap(PH_ROUTE);
         // Deduplicated multi-row GPU expert execution: reads each unique VRAM expert's W1 ONCE across all B rows!
         if (!m.g_slots.empty()) {
-            int sl[48], in_b[48], rk[48], ng = 0;
-            for (size_t i = 0; i < m.g_slots.size() && ng < 48; i++) {
+            const size_t np = m.g_slots.size();
+            std::vector<int> sl(np), in_b(np), rk(np);
+            int ng = 0;
+            for (size_t i = 0; i < np; i++) {
                 const int q = m.g_ranks[i];
                 const int r = q / K;
                 const int k_idx = q % K;
@@ -315,7 +317,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
             if (ng) {
                 gpu::GraphPause gp(true);
                 gpu::experts_run_y_batch(slab_, m.gd + (dptr)((size_t)E * sizeof(f32)), (int)EL,
-                                         m.yg, B, ng, sl, in_b, rk, c.act_clamp);
+                                         m.yg, B, ng, sl.data(), in_b.data(), rk.data(), c.act_clamp);
             }
         }
         const int nb = bl && cpu ? next_moe(b) : -1;
@@ -576,7 +578,7 @@ const LogitCands* Engine::row_next(f32 delta) {
     pos_ += 1;
     stats_.row_kept++;
     if (idx < 8 && m_->rows_batch_ok[idx] && delta == m_->rows_batch_delta) {
-        h2_partial_ = true;
+        h2_partial_ = h2_on_;
         logits_state_ = 2;
         return &m_->rows_cands[idx];
     }

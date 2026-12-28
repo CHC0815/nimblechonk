@@ -1720,12 +1720,13 @@ void experts_run_y_batch(ExpertSlab* s, dptr r, int r_stride, dptr Y, int B, int
                          const int* slots, const int* inputs, const int* rows, f32 clamp) {
     if (n <= 0) return;
     if (B <= 1) { experts_run_y(s, r, Y, n, slots, rows, clamp); return; }
-    if (B > 8 || n > 48 || !s->cols) {
-        // Fallback for non-column slab or extreme sizes
+    if (B > 8 || !s->cols) {
+        // Fallback for non-column slab or B > 8
         for (int b = 0; b < B; ++b) {
-            int sl[32], rw[32], cnt = 0;
-            for (int p = 0; p < n; ++p) if (inputs[p] == b) { sl[cnt] = slots[p]; rw[cnt++] = rows[p]; }
-            if (cnt) experts_run_y(s, r + (dptr)((size_t)b * (size_t)r_stride * sizeof(f32)), Y, cnt, sl, rw, clamp);
+            std::vector<int> sl, rw;
+            for (int p = 0; p < n; ++p) if (inputs[p] == b) { sl.push_back(slots[p]); rw.push_back(rows[p]); }
+            if (!sl.empty())
+                experts_run_y(s, r + (dptr)((size_t)b * (size_t)r_stride * sizeof(f32)), Y, (int)sl.size(), sl.data(), rw.data(), clamp);
         }
         return;
     }
@@ -1759,40 +1760,51 @@ void experts_run_y_batch(ExpertSlab* s, dptr r, int r_stride, dptr Y, int B, int
         u64 rec[48];
         int16_t gidx[8][48];
     };
-    HostBatchListG pl{};
-    for (int m = 0; m < 8; ++m) for (int q = 0; q < 48; ++q) pl.gidx[m][q] = -1;
-
-    int gslot[48];
-    int ng = 0;
-    u64 cr[48];
-    int ci[48], co[48];
-    for (int p = 0; p < n; ++p) {
-        const int slot = slots[p], in = inputs[p];
-        if (slot < 0 || slot >= s->n_slots || !s->filled[slot]) die("experts_run_y_batch: bad slot %d", slot);
-        if (in < 0 || in >= B || rows[p] < 0) die("experts_run_y_batch: bad input/row");
-        int q = 0;
-        while (q < ng && !(gslot[q] == slot && pl.gidx[in][q] < 0)) q++;
-        if (q == ng) {
-            if (ng >= 48) die("experts_run_y_batch: > 48 unique experts");
-            gslot[ng] = slot;
-            pl.rec[ng] = slab_slot_ptr(s, slot);
-            ng++;
+    // Process in chunks of <= 48 unique experts (single launch for almost all B <= 8 steps, zero truncation!)
+    std::vector<u8> done_p((size_t)n, 0);
+    std::vector<u64> cr;
+    std::vector<int> ci, co;
+    cr.reserve((size_t)n);
+    ci.reserve((size_t)n);
+    co.reserve((size_t)n);
+    int remaining = n;
+    while (remaining > 0) {
+        HostBatchListG pl{};
+        for (int m = 0; m < 8; ++m) for (int q = 0; q < 48; ++q) pl.gidx[m][q] = -1;
+        int gslot[48];
+        int ng = 0;
+        cr.clear(); ci.clear(); co.clear();
+        for (int p = 0; p < n; ++p) {
+            if (done_p[(size_t)p]) continue;
+            const int slot = slots[p], in = inputs[p];
+            if (slot < 0 || slot >= s->n_slots || !s->filled[slot]) die("experts_run_y_batch: bad slot %d", slot);
+            if (in < 0 || in >= B || rows[p] < 0) die("experts_run_y_batch: bad input/row");
+            int q = 0;
+            while (q < ng && !(gslot[q] == slot && pl.gidx[in][q] < 0)) q++;
+            if (q == ng) {
+                if (ng >= 48) continue; // defer to next unique-expert chunk
+                gslot[ng] = slot;
+                pl.rec[ng] = slab_slot_ptr(s, slot);
+                ng++;
+            }
+            const int local_p = (int)cr.size();
+            pl.gidx[in][q] = (int16_t)local_p;
+            cr.push_back(pl.rec[q]);
+            ci.push_back(local_p);
+            co.push_back(rows[p]);
+            done_p[(size_t)p] = 1;
+            remaining--;
         }
-        pl.gidx[in][q] = (int16_t)p;
-        cr[p] = pl.rec[q];
-        ci[p] = p;
-        co[p] = rows[p];
-    }
+        const int batch_n = (int)cr.size();
+        f32 tc = 2.0f / clamp;
+        void* a1[] = {&pl, &r, &r_stride, &B, &s->g, &tc, &clamp};
+        kprobe_bytes((u64)ng * (u64)s->hidden * (u64)(s->latent / 2 + s->latent / 32));
+        launch(s->b1, (u32)ng * s->bnblk1, 1, 1, 32, 1, 1, 0, a1);
 
-    f32 tc = 2.0f / clamp;
-    void* a1[] = {&pl, &r, &r_stride, &B, &s->g, &tc, &clamp};
-    kprobe_bytes((u64)ng * (u64)s->hidden * (u64)(s->latent / 2 + s->latent / 32));
-    launch(s->b1, (u32)ng * s->bnblk1, 1, 1, 32, 1, 1, 0, a1);
-
-    // Column-sparse W2 across all B rows in chunk(s) of s->maxp (single launch for B<=4!)
-    for (int off = 0; off < n; off += s->maxp) {
-        const int cnt = std::min(s->maxp, n - off);
-        c_phase2(s, Y, cnt, cr + off, ci + off, co + off);
+        for (int off = 0; off < batch_n; off += s->maxp) {
+            const int cnt = std::min(s->maxp, batch_n - off);
+            c_phase2(s, Y, cnt, cr.data() + off, ci.data() + off, co.data() + off);
+        }
     }
 }
 

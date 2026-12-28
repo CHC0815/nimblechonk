@@ -498,12 +498,15 @@ static inline u16 f32_to_fp16_dense(f32 f) {
     u32 m = u & 0x7FFFFFu;
     if (e <= 0) {
         if (e < -10) return (u16)s;
-        m = (m | 0x800000u) >> (1 - e);
-        return (u16)(s | ((m + 0x1000u) >> 13));
-    } else if (e >= 31) {
-        return (u16)(s | 0x7BFFu);
+        u32 sub = ((m | 0x800000u) >> (1 - e)) + 0x1000u;
+        u32 q = sub >> 13;
+        if (q >= 0x400u) return (u16)(s | 0x0400u); // carried cleanly into smallest normal
+        return (u16)(s | q);
     }
-    return (u16)(s | ((u32)e << 10) | ((m + 0x1000u) >> 13));
+    u32 mant = m + 0x1000u;
+    if (mant & 0x800000u) { mant = 0; ++e; }
+    if (e >= 31) return (u16)(s | 0x7BFFu);
+    return (u16)(s | ((u32)e << 10) | (mant >> 13));
 }
 
 void quantize_hostmat_rht128_nvfp4(HostMat& m) {

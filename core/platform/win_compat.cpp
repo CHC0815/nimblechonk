@@ -207,6 +207,14 @@ struct IoUringEngine {
         nc_platform_unpin_thread();
         int rc = io_uring_queue_init(kQueueDepth, &ring, 0);
         if (rc == 0) {
+            // Pin io_uring's lazily-spawned iou-wrk-* kernel threads off CPU 0 and off the engine core (C11)
+            {
+                cpu_set_t iowq_set;
+                CPU_ZERO(&iowq_set);
+                if (pthread_getaffinity_np(pthread_self(), sizeof(iowq_set), &iowq_set) == 0) {
+                    (void)io_uring_register_iowq_aff(&ring, sizeof(iowq_set), &iowq_set);
+                }
+            }
             // Probe io_uring_enter with a NOP SQE: containers/seccomp may allow io_uring_setup
             // while blocking io_uring_enter (EPERM/ENOSYS), which would otherwise hang callers.
             bool enter_ok = false;
@@ -1201,6 +1209,36 @@ BOOL ReadFile(HANDLE h, LPVOID buf, DWORD len, LPDWORD got, LPOVERLAPPED ov) {
         return TRUE;
     }
     uint64_t off = ((uint64_t)ov->OffsetHigh << 32) | (uint64_t)ov->Offset;
+    // Synchronous handle with OVERLAPPED passed only to supply a positional file offset (Win32 pread semantics)
+    if (!wh->overlapped) {
+        uint8_t* dst = (uint8_t*)buf;
+        DWORD total = 0;
+        int cur_fd = wh->fd;
+        while (total < len) {
+            ssize_t r = pread(cur_fd, dst + total, (size_t)(len - total), (off_t)(off + total));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EINVAL && cur_fd == wh->fd && wh->fd_buf >= 0) {
+                    cur_fd = wh->fd_buf;
+                    continue;
+                }
+                DWORD err = errno_to_win32(errno);
+                ov->Internal = err;
+                ov->InternalHigh = total;
+                if (got) *got = total;
+                g_last_err = err;
+                return FALSE;
+            }
+            if (r == 0) break;
+            total += (DWORD)r;
+        }
+        ov->Internal = (total == 0 && len > 0) ? ERROR_HANDLE_EOF : ERROR_SUCCESS;
+        ov->InternalHigh = total;
+        if (got) *got = total;
+        if (total == 0 && len > 0) { g_last_err = ERROR_HANDLE_EOF; return FALSE; }
+        g_last_err = ERROR_SUCCESS;
+        return TRUE;
+    }
     uintptr_t raw_ev = (uintptr_t)ov->hEvent;
     bool skip_iocp = (raw_ev & 1u) != 0;
     WinHandle* ev = (WinHandle*)(raw_ev & ~(uintptr_t)1u);
@@ -1239,6 +1277,35 @@ BOOL WriteFile(HANDLE h, LPCVOID buf, DWORD len, LPDWORD written, LPOVERLAPPED o
         return TRUE;
     }
     uint64_t off = ((uint64_t)ov->OffsetHigh << 32) | (uint64_t)ov->Offset;
+    // Synchronous handle with OVERLAPPED passed only to supply a positional file offset (Win32 pwrite semantics)
+    if (!wh->overlapped) {
+        const uint8_t* src = (const uint8_t*)buf;
+        DWORD total = 0;
+        int cur_fd = wh->fd;
+        while (total < len) {
+            ssize_t r = pwrite(cur_fd, src + total, (size_t)(len - total), (off_t)(off + total));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EINVAL && cur_fd == wh->fd && wh->fd_buf >= 0) {
+                    cur_fd = wh->fd_buf;
+                    continue;
+                }
+                DWORD err = errno_to_win32(errno);
+                ov->Internal = err;
+                ov->InternalHigh = total;
+                if (written) *written = total;
+                g_last_err = err;
+                return FALSE;
+            }
+            if (r == 0) break;
+            total += (DWORD)r;
+        }
+        ov->Internal = ERROR_SUCCESS;
+        ov->InternalHigh = total;
+        if (written) *written = total;
+        g_last_err = ERROR_SUCCESS;
+        return TRUE;
+    }
     uintptr_t raw_ev = (uintptr_t)ov->hEvent;
     bool skip_iocp = (raw_ev & 1u) != 0;
     WinHandle* ev = (WinHandle*)(raw_ev & ~(uintptr_t)1u);

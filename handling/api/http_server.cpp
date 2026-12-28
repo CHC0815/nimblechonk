@@ -211,6 +211,8 @@ bool read_http_req(int fd, HttpReq& req) {
         return true;
     }
 
+    constexpr size_t kMaxContentLen = 64u << 20;
+    if (content_len > kMaxContentLen) return false;
     req.body = buf.substr(body_start);
     while (req.body.size() < content_len) {
         ssize_t r = recv(fd, tmp, sizeof(tmp), 0);
@@ -545,7 +547,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
         server_log("tiers: %zu experts (%.2f MB ea): %d VRAM (%.2f GB), %.2f GiB RAM (%zu experts, %.1f GiB avail, cap %.1f GiB), %zu SSD",
                    n_exp, (double)rec / 1e6, eo.vram_slots, (double)eo.vram_slots * (double)rec / 1e9,
                    (double)to.ram_bytes / gib, ram_exp, (double)ms.ullAvailPhys / gib,
-                   cfg.memory.ram_limit_gib, ssd_exp);
+                   eff_ram_limit_gib, ssd_exp);
     }
 
     tiers.reset(new Tiers(ck, eng->slab(), *cpu, to));
@@ -1395,6 +1397,14 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     std::lock_guard<std::mutex> lk(tele.mu);
                     tele.active_req_id = cid;
                 }
+                struct ActiveReqGuard {
+                    Telemetry& t;
+                    ~ActiveReqGuard() {
+                        std::lock_guard<std::mutex> lk(t.mu);
+                        t.active_req_id.clear();
+                        if (t.state != "ready") t.state = "ready";
+                    }
+                } active_guard{tele};
                 OutputParser parser(rt.tok);
                 if (is_client_disconnected(cfd)) return;
                 bool client_ok = true;
@@ -1491,6 +1501,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 };
 
                 std::string acc_content;
+                int non_stream_tok = 0;
                 auto res = rt.run_chat_completion(msgs, effort, tools_json, sp, max_new, &tele, [&](int tid) -> bool {
                     std::vector<OutputParser::Delta> deltas;
                     bool cont = parser.feed(tid, &deltas);
@@ -1498,6 +1509,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                         if (d.channel == OutputParser::CONTENT) acc_content += d.text;
                     }
                     send_deltas(deltas);
+                    if (!stream && ((++non_stream_tok & 3) == 0) && is_client_disconnected(cfd)) client_ok = false;
                     if (!client_ok) return false;
                     for (const auto& st : stops) {
                         if (acc_content.size() >= st.size() &&
@@ -1832,8 +1844,9 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             {
                 std::lock_guard<std::mutex> lk(job->mu);
                 job->done = true;
+                // Keep lock held across notify_one() to prevent CV use-after-free on stack-allocated EngJob!
+                job->cv.notify_one();
             }
-            job->cv.notify_one();
             last_active_ts = std::chrono::steady_clock::now();
             idle_spilled = false;
         } else if (!idle_spilled && rt.radix.opts.disk_spillover) {
@@ -1872,8 +1885,8 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             {
                 std::lock_guard<std::mutex> jlk(job->mu);
                 job->done = true;
+                job->cv.notify_one();
             }
-            job->cv.notify_one();
         }
     }
     for (auto& w : http_workers) {

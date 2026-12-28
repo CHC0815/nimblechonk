@@ -2525,6 +2525,7 @@ void Tiers::start_rows(const f32* const* r, int B, f32* y) {
             if (slot_list[u] == h.slot) { idx = u; break; }
         }
         if (idx < 0) {
+            if (n_u >= 256) die("Tiers::start_rows: > 256 unique RAM experts");
             idx = n_u++;
             slot_list[idx] = h.slot;
             I.ev_rec.push_back(I.ram_ptr(h.slot));
@@ -2543,16 +2544,16 @@ void Tiers::finish_rows(const f32* const* r, int B, f32* y) {
     Impl& I = *im;
     const i64 t0 = qpc();
     if (!I.open || !I.ranked) die("Tiers::finish_rows without begin_rows()");
-    I.open = false;
     const size_t L = (size_t)I.latent;
     i64 e0 = qpc();
     if (I.rows_started >= 0) {
         I.cpu.evaluate_each_join();
     } else if (!I.hits.empty()) {
-        // Fallback when start_rows wasn't called before finish_rows
+        // Fallback when start_rows wasn't called before finish_rows (must run while I.open is still true)
         start_rows(r, B, y);
         if (I.rows_started >= 0) I.cpu.evaluate_each_join();
     }
+    I.open = false;
     I.rows_started = -1;
     I.st.ms_eval += ticks_ms(qpc() - e0);
     size_t remaining = I.miss.size();

@@ -540,6 +540,12 @@ int DFlash2Gen::generate(Engine& eng, Tiers* tiers, int first_tok, bool has_last
         if (!keep_going) break;
         anchor = bonus_tok;
     }
+    // Flush trailing accepted taps into DFlash2 KV cache so multi-turn continuations stay RoPE-aligned
+    if (n_pending > 0 && using_eng_tap && eng.dflash_taps_dev()) {
+        std::vector<f32> trailing_taps((size_t)n_pending * 5 * (size_t)H);
+        gpu::download(trailing_taps.data(), eng.dflash_taps_dev(), trailing_taps.size() * sizeof(f32));
+        on_prefill_taps(trailing_taps.data(), n_pending);
+    }
     return emitted;
 }
 

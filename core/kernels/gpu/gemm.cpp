@@ -1568,10 +1568,14 @@ GemmPlan gemm_plan_mv(const Mat& W, int M) {
 
 static dptr g_rht_x = 0, g_rht_w = 0;
 static size_t g_rht_x_cap = 0, g_rht_w_cap = 0;
+static dptr g_rht_w_src = 0;
+static int g_rht_w_r0 = -1, g_rht_w_nr = 0;
 
-static void gemm_rht_release() {
+void gemm_rht_release() {
+    if (g_rht_w) gemm_mv_forget_at(g_rht_w);
     if (g_rht_x) { release(g_rht_x); g_rht_x = 0; g_rht_x_cap = 0; }
     if (g_rht_w) { release(g_rht_w); g_rht_w = 0; g_rht_w_cap = 0; }
+    g_rht_w_src = 0; g_rht_w_r0 = -1; g_rht_w_nr = 0;
 }
 
 static void gemm_rht_strip(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, const char* who) {
@@ -1584,46 +1588,57 @@ static void gemm_rht_strip(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y
         g_rht_x = alloc(x_bytes);
         g_rht_x_cap = x_bytes;
     }
-    // Decode W into MXFP8 (E4M3 + E8M0 per 32 cols) in 6144-row strips (~19 MiB) -> 2x faster Blackwell FP8 Tensor Core GEMM!
-    const int strip_rows = std::min(nr, 6144);
-    const size_t wpad = (((size_t)strip_rows * (size_t)W.cols) + 63u) & ~(size_t)63u;
-    const size_t sbytes = (size_t)strip_rows * (size_t)(W.cols / 32);
-    const size_t w_bytes = wpad + sbytes + 64u;
+    // Decode W directly to BF16 (gemx_dec unpacks to BF16 anyway; avoids lossy MXFP8 round-trip!).
+    // 12288 rows covers full wqkvg (9216 x 3072 = 54 MiB BF16) in ONE strip so it is decoded ONCE per block
+    // across all 16..64 prefill micro-batches instead of 16..64x per block!
+    const int strip_rows = std::min(nr, 12288);
+    const size_t w_bytes = (size_t)strip_rows * (size_t)W.cols * 2u + 64u;
     if (w_bytes > g_rht_w_cap) {
-        if (g_rht_w) release(g_rht_w);
+        if (g_rht_w) { gemm_mv_forget_at(g_rht_w); release(g_rht_w); }
         g_rht_w = alloc(w_bytes);
         g_rht_w_cap = w_bytes;
+        g_rht_w_src = 0; g_rht_w_r0 = -1; g_rht_w_nr = 0;
     }
-    const dptr g_rht_s = g_rht_w + wpad;
     const unsigned base_flags = flags & ~GEMM_SAME_X;
-    // If all M tokens fit in a single m_chunk, rotate X ONCE and reuse across all weight strips
-    if (M <= m_chunk) {
-        rht_rotate_batch(X, ldx, g_rht_x, M, W.cols, b_rht);
+    if (nr <= strip_rows) {
+        // Single-strip fast path: cache decoded BF16 + g_mx wide form across all micro-batches of this block!
+        if (g_rht_w_src != W.w || g_rht_w_r0 != r0 || g_rht_w_nr != nr) {
+            gemm_mv_forget_at(g_rht_w);
+            mat_decode_bf16_rows(W, r0, nr, g_rht_w);
+            g_rht_w_src = W.w; g_rht_w_r0 = r0; g_rht_w_nr = nr;
+        }
+        Mat mbf{MatKind::BF16, nr, W.cols, g_rht_w, 0, 1.0f};
+        const WOp op = make_op(mbf, who);
+        for (int m0 = 0; m0 < M; m0 += m_chunk) {
+            const int mc = std::min(m_chunk, M - m0);
+            const dptr Xm = X + (size_t)m0 * (size_t)ldx * sizeof(f32);
+            const dptr Ym = Y + (size_t)m0 * (size_t)ldy * sizeof(f32);
+            rht_rotate_batch(Xm, ldx, g_rht_x, mc, W.cols, b_rht);
+            g_mh_x = MhX();
+            gemm_run(op, g_rht_x, W.cols, Ym, ldy, mc, base_flags, clamp, who);
+        }
         g_mh_x = MhX();
+        return;
     }
-    // Outer loop over weight strips so each decoded MXFP8 strip is reused across ALL m_chunk slices of X
-    for (int s = 0; s < nr; s += strip_rows) {
-        const int cur = std::min(strip_rows, nr - s);
-        // CRITICAL: evict any cached g_mx wide-form decode keyed by g_rht_w BEFORE overwriting g_rht_w!
-        gemm_mv_forget_at(g_rht_w);
-        mat_decode_fp8_rows(W, r0 + s, cur, g_rht_w, g_rht_s);
-        Mat mfp8{MatKind::FP8, cur, W.cols, g_rht_w, g_rht_s, 1.0f};
-        const WOp op = make_op(mfp8, who);
-        if (M <= m_chunk) {
-            const dptr Ys = Y + (size_t)s * sizeof(f32);
-            gemm_run(op, g_rht_x, W.cols, Ys, ldy, M, base_flags, clamp, who);
-        } else {
-            for (int m0 = 0; m0 < M; m0 += m_chunk) {
-                const int mc = std::min(m_chunk, M - m0);
-                const dptr Xm = X + (size_t)m0 * (size_t)ldx * sizeof(f32);
-                const dptr Ym = Y + ((size_t)m0 * (size_t)ldy + (size_t)s) * sizeof(f32);
-                rht_rotate_batch(Xm, ldx, g_rht_x, mc, W.cols, b_rht);
-                g_mh_x = MhX();
-                gemm_run(op, g_rht_x, W.cols, Ym, ldy, mc, base_flags, clamp, who);
+    // Multi-strip path: outer loop over M chunks so X is rotated ONCE per chunk (never re-rotated per weight strip!)
+    for (int m0 = 0; m0 < M; m0 += m_chunk) {
+        const int mc = std::min(m_chunk, M - m0);
+        const dptr Xm = X + (size_t)m0 * (size_t)ldx * sizeof(f32);
+        rht_rotate_batch(Xm, ldx, g_rht_x, mc, W.cols, b_rht);
+        g_mh_x = MhX();
+        for (int s = 0; s < nr; s += strip_rows) {
+            const int cur = std::min(strip_rows, nr - s);
+            if (g_rht_w_src != W.w || g_rht_w_r0 != r0 + s || g_rht_w_nr != cur) {
+                gemm_mv_forget_at(g_rht_w);
+                mat_decode_bf16_rows(W, r0 + s, cur, g_rht_w);
+                g_rht_w_src = W.w; g_rht_w_r0 = r0 + s; g_rht_w_nr = cur;
             }
+            Mat mbf{MatKind::BF16, cur, W.cols, g_rht_w, 0, 1.0f};
+            const WOp op = make_op(mbf, who);
+            const dptr Ym = Y + ((size_t)m0 * (size_t)ldy + (size_t)s) * sizeof(f32);
+            gemm_run(op, g_rht_x, W.cols, Ym, ldy, mc, base_flags, clamp, who);
         }
     }
-    gemm_mv_forget_at(g_rht_w);
     g_mh_x = MhX();
 }
 
@@ -1663,7 +1678,7 @@ void gemm_mv_scratch(dptr p, size_t bytes) {
 
 size_t gemm_mv_weights_bytes(const Mat& W, bool tiny) {
     if (W.cols % 256 || W.rows < 256 || W.cols <= 0) return 0;
-    const int kind = (W.kind == MatKind::FP8 || W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) ? K_FP8 : K_BF16;
+    const int kind = W.kind == MatKind::FP8 ? K_FP8 : K_BF16;
     return (mx_bytes(kind, W.rows, W.cols, tiny && kind == K_FP8) + 255) / 256 * 256;
 }
 
@@ -1678,7 +1693,8 @@ void gemm_mv_forget() {
     g_mx.clear();
     g_mx_used = 0;
     g_mh_x = MhX();
-    gemm_rht_release();
+    // Invalidate cached RHT strip key WITHOUT freeing g_rht_x/g_rht_w (avoids 40+ cuMemFree full-GPU syncs per segment!)
+    g_rht_w_src = 0; g_rht_w_r0 = -1; g_rht_w_nr = 0;
 }
 
 void gemm_mv_forget_at(dptr w) {
@@ -1715,7 +1731,8 @@ void gemm_mv_parts_run(dptr key, int rows, int cols, dptr X, int ldx, dptr Y, in
 }
 
 MvForm gemm_mv_form(const Mat& W) {
-    if (W.kind == MatKind::FP8 || W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) return {K_FP8, W.cols};
+    if (W.kind == MatKind::FP8) return {K_FP8, W.cols};
+    if (W.kind == MatKind::NVFP4 || W.kind == MatKind::Q6_RHT64) return {K_BF16, W.cols};
     if (mat_is_mix11(W)) return {K_P12, W.cols};   // (the pass opens it to 12-bit rows, mix11.h)
     // make_op checks a packed matrix once, with two copies from the device: done here, before anything is queued. Inside the
     // first pass each of them waits for the GPU (0.3 s for 4,000 tokens)

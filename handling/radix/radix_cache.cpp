@@ -678,6 +678,8 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
                         disk_used_bytes_ = 0;
                     disk_entries_.erase(disk_entries_.begin() + (ptrdiff_t)idx);
                     save_disk_index();
+                    // session_load resets AttCores before returning false: reset engine/radix state to avoid pos/AttCore desync
+                    clear(&eng, dflash);
                 }
             }
         }
@@ -763,6 +765,16 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
                     last_mode = mode_out;
                     last_conv.eos = false;
                     return ids;
+                } else {
+                    (void)unlink(p.c_str());
+                    if (disk_used_bytes_ >= disk_entries_[(size_t)idx].bytes)
+                        disk_used_bytes_ -= disk_entries_[(size_t)idx].bytes;
+                    else
+                        disk_used_bytes_ = 0;
+                    disk_entries_.erase(disk_entries_.begin() + (ptrdiff_t)idx);
+                    save_disk_index();
+                    // session_load resets AttCores before returning false: reset engine/radix state to avoid pos/AttCore desync
+                    clear(&eng, dflash);
                 }
             }
         }

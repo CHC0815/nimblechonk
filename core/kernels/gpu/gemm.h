@@ -167,6 +167,7 @@ void gemm_mv_weights(dptr p, size_t bytes);
 size_t gemm_mv_weights_bytes(const Mat& W, bool tiny = false);      // 0 = this matrix does not use the wide form; tiny: with GEMM_TINY
 void gemm_mv_forget();
 void gemm_mv_forget_at(dptr w);                  // the matrices whose weights start at w only
+void gemm_rht_release();                         // free temporary RHT prefill buffers at end of pass
 // A FP8 matrix of which only some rows at a time are in memory by rows (an FFN stored by columns), decoded as a whole into the
 // memory of gemm_mv_weights: gemm_mv_parts takes the room (None: there is none, multiply the parts one by one; Ready: it is
 // decoded already), gemm_mv_part queues the decoding of the rows from r0 (a multiple of 128) on, which may be overwritten

@@ -1353,8 +1353,15 @@ void attn_compact_window(AttCore* a, int sink_tokens, int keep_tail) {
     const int dst0 = sink_tokens;
     const int shift = src0 - dst0; // > 0
     if (keep_tail > 0 && shift > 0) {
+        bool synced_host = false;
         for (int x = 0; x < a->narr; ++x) {
             const CacheArr& r = a->arr[x];
+            if (r.host_mapped && r.host_p) {
+                if (!synced_host) { sync(); synced_host = true; }
+                u8* hp = (u8*)r.host_p;
+                memmove(hp + (size_t)dst0 * r.stride, hp + (size_t)src0 * r.stride, (size_t)keep_tail * r.stride);
+                continue;
+            }
             for (int off = 0; off < keep_tail; off += shift) {
                 const int cnt = std::min(shift, keep_tail - off);
                 copy(r.p + (size_t)(dst0 + off) * r.stride,
@@ -1405,10 +1412,16 @@ void attn_export(AttCore* a, int row0, int n, void* const* dst) {
     if (a->lent) die("attn_export: the core uses lent cache memory (attn_lend)");
     if (n == 0) return;
     if (!dst) die("attn_export: null destination list");
+    bool synced_host = false;
     for (int x = 0; x < a->narr; x++) {
         if (!dst[x]) die("attn_export: null destination for array %d", x);
         const CacheArr& r = a->arr[x];
-        download(dst[x], r.p + (size_t)row0 * r.stride, (size_t)n * r.stride);
+        if (r.host_mapped && r.host_p) {
+            if (!synced_host) { sync(); synced_host = true; }
+            memcpy(dst[x], (const u8*)r.host_p + (size_t)row0 * r.stride, (size_t)n * r.stride);
+        } else {
+            download(dst[x], r.p + (size_t)row0 * r.stride, (size_t)n * r.stride);
+        }
     }
 }
 void attn_import(AttCore* a, int row0, int n, const void* const* src) {
@@ -1422,9 +1435,15 @@ void attn_import(AttCore* a, int row0, int n, const void* const* src) {
     a->len = row0;                                      // implicit truncate (rows >= row0 are replaced)
     if (n == 0) return;
     if (a->progressive) for (int x = 0; x < a->narr; x++) arr_grow(a, a->arr[x], row0 + n);
+    bool synced_host = false;
     for (int x = 0; x < a->narr; x++) {
         const CacheArr& r = a->arr[x];
-        upload(r.p + (size_t)row0 * r.stride, src[x], (size_t)n * r.stride);
+        if (r.host_mapped && r.host_p) {
+            if (!synced_host) { sync(); synced_host = true; }
+            memcpy((u8*)r.host_p + (size_t)row0 * r.stride, src[x], (size_t)n * r.stride);
+        } else {
+            upload(r.p + (size_t)row0 * r.stride, src[x], (size_t)n * r.stride);
+        }
     }
     a->len = row0 + n;
 }

@@ -1732,6 +1732,18 @@ __device__ void mv_nvfp4_core(const u8* __restrict__ W, const u8* __restrict__ S
     }
 }
 
+__device__ __forceinline__ uint2 qr_ld2_ef(const uint2* p, u64 pol) {
+#if __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm("ld.global.L2::cache_hint.v2.b32 {%0,%1}, [%2], %3;"
+        : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return *p;
+#endif
+}
+
 template <int NBATCH>
 __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, const float* __restrict__ X,
                            float* __restrict__ Y, int rows, int cols, int R, int act, float clamp) {
@@ -1757,6 +1769,10 @@ __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, 
 
     const size_t row_w = (size_t)cols * 3u / 4u;
     const size_t row_s = (size_t)(cols >> 5);
+    u64 pol = 0;
+#if __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
 
     int ri = 0;
     for (; ri + 1 < n_r; ri += 2) {
@@ -1767,8 +1783,8 @@ __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, 
         if (tid < nb) {
             const uint2* wpa = (const uint2*)(W + (size_t)ra * row_w + (size_t)tid * 24u);
             const uint2* wpb = (const uint2*)(W + (size_t)rb * row_w + (size_t)tid * 24u);
-            uint2 a0 = wpa[0], a1 = wpa[1], a2 = wpa[2];
-            uint2 b0 = wpb[0], b1 = wpb[1], b2 = wpb[2];
+            uint2 a0 = qr_ld2_ef(wpa, pol), a1 = qr_ld2_ef(wpa + 1, pol), a2 = qr_ld2_ef(wpa + 2, pol);
+            uint2 b0 = qr_ld2_ef(wpb, pol), b1 = qr_ld2_ef(wpb + 1, pol), b2 = qr_ld2_ef(wpb + 2, pol);
             const float sca = fp16_to_f32_dev(S[(size_t)ra * row_s + (size_t)tid]);
             const float scb = fp16_to_f32_dev(S[(size_t)rb * row_s + (size_t)tid]);
             const u32 ga[8] = {
@@ -1819,7 +1835,7 @@ __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, 
         for (int b = 0; b < NBATCH; ++b) acc[b] = 0.0f;
         if (tid < nb) {
             const uint2* wp = (const uint2*)(W + (size_t)r * row_w + (size_t)tid * 24u);
-            uint2 p0 = wp[0], p1 = wp[1], p2 = wp[2];
+            uint2 p0 = qr_ld2_ef(wp, pol), p1 = qr_ld2_ef(wp + 1, pol), p2 = qr_ld2_ef(wp + 2, pol);
             const u32 g[8] = {
                 p0.x & 0xFFFFFFu,
                 (p0.x >> 24) | ((p0.y & 0xFFFFu) << 8),
@@ -2106,19 +2122,25 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
         launch(qr.rht_rot, (u32)B, (u32)(cols / b_rht), 1, (u32)b_rht, 1, 1, 0, rargs);
         const int nb = cols / 32;
         const u32 T = (u32)((nb + 31) / 32 * 32);
-        int R = (B <= 2) ? 8 : 4;
-        if (R > (int)T) R = (int)T;
-        const u32 grid = (u32)((W.rows + R - 1) / R);
-        const u32 shmem = 4u * (u32)B * (u32)R * (T / 32);
-        dptr w = W.w, s = W.s, xr = qr.x_rot_buf;
+        dptr w = W.w, s = W.s;
         int rows = W.rows, act_i = act ? 1 : 0;
-        if (W.kind == MatKind::NVFP4) {
-            f32 gs = W.global_scale;
-            void* margs[] = {&w, &s, &xr, &y, &rows, &cols, &R, &gs, &act_i, &clamp};
-            launch(qr.mv_nvfp4[B - 1], grid, 1, 1, T, 1, 1, shmem, margs);
-        } else {
-            void* margs[] = {&w, &s, &xr, &y, &rows, &cols, &R, &act_i, &clamp};
-            launch(qr.mv_q6[B - 1], grid, 1, 1, T, 1, 1, shmem, margs);
+        // mv_nvfp4 / mv_q6 are compiled for B=1..4; chunk B > 4 safely to prevent out-of-bounds kernel-table reads!
+        for (int b0 = 0; b0 < B; b0 += 4) {
+            const int bc = std::min(4, B - b0);
+            int R = (bc <= 2) ? 8 : 4;
+            if (R > (int)T) R = (int)T;
+            const u32 grid = (u32)((W.rows + R - 1) / R);
+            const u32 shmem = 4u * (u32)bc * (u32)R * (T / 32);
+            dptr xr = qr.x_rot_buf + (dptr)((size_t)b0 * (size_t)cols * sizeof(f32));
+            dptr yb = y + (dptr)((size_t)b0 * (size_t)rows * sizeof(f32));
+            if (W.kind == MatKind::NVFP4) {
+                f32 gs = W.global_scale;
+                void* margs[] = {&w, &s, &xr, &yb, &rows, &cols, &R, &gs, &act_i, &clamp};
+                launch(qr.mv_nvfp4[bc - 1], grid, 1, 1, T, 1, 1, shmem, margs);
+            } else {
+                void* margs[] = {&w, &s, &xr, &yb, &rows, &cols, &R, &act_i, &clamp};
+                launch(qr.mv_q6[bc - 1], grid, 1, 1, T, 1, 1, shmem, margs);
+            }
         }
         return;
     }

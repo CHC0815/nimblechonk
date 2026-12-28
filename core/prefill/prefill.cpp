@@ -640,12 +640,24 @@ Plan Prefill::plan(int n, int pos0) const {
         const int parts = (TT + PEXP_CHUNK - 1) / PEXP_CHUNK;
         return (TT + parts - 1) / parts;
     };
-    // attention cache rows that run() will still reserve (progressive caches): the plan must count them, else
-    // a plan made before run() (by a caller, or pf_main's printout) overestimates what is left for the module
+    // attention cache rows that run() will still reserve (progressive caches): use attn_reserve_bytes() so
+    // host-mapped kv_host_kv arrays (0 GPU VRAM) are never mistakenly deducted from VRAM budget!
     size_t att_grow = 0;
     for (const BlockRef& k : m_.blk)
         if (k.att && !(o_.park && o_.park->parked(k.att)) && gpu::attn_progressive(k.att) && gpu::attn_capacity(k.att) < pos0 + n)
-            att_grow += (size_t)(pos0 + n - gpu::attn_capacity(k.att)) * gpu::attn_cache_layout(k.att).bytes_per_token;
+            att_grow += gpu::attn_reserve_bytes(k.att, pos0 + n);
+    // Account for persistent RHT strip scratch (g_rht_x <= 48 MiB + g_rht_w <= 72 MiB) when any block uses NVFP4/Q6_RHT64
+    size_t rht_scratch = 0;
+    for (const BlockRef& k : m_.blk) {
+        for (const Mat* W : {&k.wqkvg, &k.wo}) {
+            if (W->w && (W->kind == MatKind::NVFP4 || W->kind == MatKind::Q6_RHT64)) {
+                const size_t x_b = (size_t)std::min(n, 4096) * (size_t)W->cols * sizeof(f32);
+                const size_t w_b = (size_t)std::min(W->rows, 12288) * (size_t)W->cols * 2u + 64u;
+                rht_scratch = std::max(rht_scratch, x_b + w_b);
+            }
+        }
+    }
+    att_grow += rht_scratch;
     const size_t fr0 = gpu::mem_free();
     const size_t fr = fr0 > att_grow ? fr0 - att_grow : 0;
     const size_t avail = fr > o_.vram_reserve + ((size_t)256 << 20) ? fr - o_.vram_reserve - ((size_t)256 << 20) : 0;
@@ -1506,6 +1518,7 @@ void Prefill::Impl::run(const Request& rq) {
     gpu::free_pinned(emb_pin);
     gpu::gemm_mv_scratch(0, 0);
     gpu::gemm_mv_weights(0, 0);
+    gpu::gemm_rht_release();
     gpu::mix11_forget(mixbuf);
     free_all();
     gpu::gdp_prefill_release_scratch();
