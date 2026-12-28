@@ -36,7 +36,7 @@ Hardware: **AMD Ryzen 9 9900X** (12C/24T, Zen 5 AVX-512), **NVIDIA RTX 5070 Ti 1
 | *Earlier Baseline* (BF16 dense + B=1, pre-optimization) | Native MXFP4 experts + BF16 GDP | *130.0 – 133.6 tok/s* | — | *2,735 VRAM + 7,683 RAM* |
 | *Standard `mmap` CPU/GPU Offload* (16 GB VRAM, 30 GiB RAM) | 2–3 bit requantized GGUF | *~5 – 35 tok/s* | Heavy page-cache thrash | Noticeable squared-ReLU quality loss |
 
-> **Precision note:** All 14,336 routed MoE experts (~90% of model weights) run in **full native MXFP4**, attention/shared weights stay native MXFP8, the output head is certified exact BF16 (`head2`), and KV cache is FP8 (`--kv fp32` for FP32). Default `dense_fp8` quantizes only the BF16 GDP mixer projections to MXFP8 (`--dense-fp8 off` keeps them bit-exact BF16; `NC_EXACT_W1=1` switches W1 activation dot products from 1-digit Q8 to exact 3-digit). Draft tokens from MTP / DFlash2 are always verified against the main model.
+> **Note:** Only GDP mixer projections are quantized to MXFP8 (`core.dense_fp8: true`), causing a `0.39%` (`1/256`) top-1 match reduction and `0.00023` median KLD (`0.0021` mean KLD) for a `20%+` performance uplift (`--dense-fp8 off` keeps them bit-exact BF16). All 14,336 routed MoE experts stay full native MXFP4 and `lm_head` stays certified exact BF16 (`head2`).
 
 ### Subsystem Benchmarks
 
