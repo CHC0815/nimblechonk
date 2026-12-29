@@ -1,10 +1,40 @@
 #!/usr/bin/env bash
-# install.sh — Interactive & scriptable native Linux onboarding for NimbleChonk.
+# install.sh — One-liner & scriptable native Linux onboarding for NimbleChonk.
+# Quick install: curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh | bash
 # Usage: ./install.sh [--models 1,2|base,heretic,3bpw|skip] [--active base|heretic|3bpw]
 #                     [--models-dir DIR] [--setup-pi] [--tune] [--fastfiles] [--jobs N]
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Self-bootstrap when piped via `curl -fsSL .../install.sh | bash` outside a local clone
+SCRIPT_SRC="${BASH_SOURCE[0]:-}"
+if [[ -n "$SCRIPT_SRC" && -f "$SCRIPT_SRC" ]]; then
+  ROOT="$(cd "$(dirname "$SCRIPT_SRC")" && pwd)"
+else
+  ROOT=""
+fi
+if [[ -z "$ROOT" || ! -f "$ROOT/CMakeLists.txt" ]]; then
+  INSTALL_DIR="${NC_INSTALL_DIR:-$HOME/nimblechonk}"
+  if ! command -v git >/dev/null 2>&1; then
+    echo "ERROR: 'git' is required for one-liner install." >&2
+    exit 1
+  fi
+  if [[ -d "$INSTALL_DIR/.git" ]]; then
+    echo "==> Updating existing NimbleChonk checkout in $INSTALL_DIR..."
+    git -C "$INSTALL_DIR" pull --ff-only
+  else
+    echo "==> Cloning NimbleChonk into $INSTALL_DIR..."
+    git clone https://github.com/hamb1y/nimblechonk.git "$INSTALL_DIR"
+  fi
+  exec bash "$INSTALL_DIR/install.sh" "$@"
+fi
+
+# Detect interactive terminal even when invoked via `curl ... | bash`
+TTY_IN=""
+if [[ -t 0 ]]; then
+  TTY_IN="/dev/stdin"
+elif [[ -r /dev/tty ]]; then
+  TTY_IN="/dev/tty"
+fi
 SETUP_PI=0
 RUN_TUNE=0
 BUILD_FASTFILES=0
@@ -203,9 +233,24 @@ done
 if pkg-config --exists liburing 2>/dev/null || [[ -f /usr/include/liburing.h ]]; then
   echo "  [ok] liburing detected"
 else
-  echo "ERROR: liburing headers not found (install liburing / liburing-dev)." >&2
+  echo "ERROR: liburing headers not found." >&2
+  echo "  Arch:   sudo pacman -S liburing libpng libjpeg-turbo libwebp" >&2
+  echo "  Ubuntu: sudo apt install liburing-dev libpng-dev libjpeg-dev libwebp-dev" >&2
+  echo "  Fedora: sudo dnf install liburing-devel libpng-devel libjpeg-turbo-devel libwebp-devel" >&2
   exit 1
 fi
+
+for hdr in png.h jpeglib.h webp/decode.h; do
+  if [[ -f "/usr/include/$hdr" || -f "/usr/local/include/$hdr" ]]; then
+    echo "  [ok] $hdr detected (CPU vision)"
+  else
+    echo "ERROR: missing image decoder header '/usr/include/$hdr' (needed for native CPU vision)." >&2
+    echo "  Arch:   sudo pacman -S libpng libjpeg-turbo libwebp" >&2
+    echo "  Ubuntu: sudo apt install libpng-dev libjpeg-dev libwebp-dev" >&2
+    echo "  Fedora: sudo dnf install libpng-devel libjpeg-turbo-devel libwebp-devel" >&2
+    exit 1
+  fi
+done
 
 if grep -qw avx512f /proc/cpuinfo 2>/dev/null; then
   echo "  [ok] CPU AVX-512F detected"
@@ -269,7 +314,7 @@ parse_model_list() {
 
 if [[ -n "$MODELS_ARG" ]]; then
   parse_model_list "$MODELS_ARG"
-elif [[ -t 0 ]]; then
+elif [[ -n "$TTY_IN" ]]; then
   echo ""
   echo "==> Model Selection (install directory: $MODELS_DIR)"
   for i in 0 1 2; do
@@ -281,7 +326,7 @@ elif [[ -t 0 ]]; then
     printf "      Repo: %s\n" "${MODEL_REPOS[$i]}"
   done
   echo ""
-  read -r -p "Select one or more models to install (e.g. 1,2 | 'all' | Enter to skip download): " user_sel
+  read -r -p "Select one or more models to install (e.g. 1,2 | 'all' | Enter to skip download): " user_sel <"$TTY_IN"
   if [[ -n "${user_sel// /}" ]]; then
     parse_model_list "$user_sel"
   fi
@@ -333,14 +378,14 @@ if [[ -n "$ACTIVE_ARG" ]]; then
   fi
 elif [[ "${#AVAILABLE_INDICES[@]}" -eq 1 && "${#SELECTED_INDICES[@]}" -gt 0 ]]; then
   CHOSEN_ACTIVE="${AVAILABLE_INDICES[0]}"
-elif [[ "${#AVAILABLE_INDICES[@]}" -gt 0 && -t 0 ]]; then
+elif [[ "${#AVAILABLE_INDICES[@]}" -gt 0 && -n "$TTY_IN" ]]; then
   echo ""
   echo "==> Select active model for $CFG_FILE:"
   for pos in "${!AVAILABLE_INDICES[@]}"; do
     i="${AVAILABLE_INDICES[$pos]}"
     printf "  [%d] %-34s (%s/%s)\n" "$((pos + 1))" "${MODEL_LABELS[$i]}" "$MODELS_DIR" "${MODEL_DIRS[$i]}"
   done
-  read -r -p "Active model [1-${#AVAILABLE_INDICES[@]}, Enter to keep current config]: " act_sel
+  read -r -p "Active model [1-${#AVAILABLE_INDICES[@]}, Enter to keep current config]: " act_sel <"$TTY_IN"
   if [[ -n "${act_sel// /}" ]]; then
     if [[ "$act_sel" =~ ^[0-9]+$ ]] && (( act_sel >= 1 && act_sel <= ${#AVAILABLE_INDICES[@]} )); then
       CHOSEN_ACTIVE="${AVAILABLE_INDICES[$((act_sel - 1))]}"
@@ -410,7 +455,7 @@ providers["nimblechonk"] = {
             "xhigh": None,
             "max": "max",
         },
-        "input": ["text"],
+        "input": ["text", "image"],
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
         "contextWindow": 524288,
         "maxTokens": 32768,
@@ -435,7 +480,7 @@ fi
 
 echo ""
 echo "NimbleChonk installed successfully!"
-echo "  Binary: ~/.local/bin/nimblechonk -> $ROOT/build/nimblechonk"
-echo "  Config: $CFG_FILE"
-echo "  Check:  nimblechonk config"
-echo "  Serve:  nimblechonk serve"
+echo "  Binary:  ~/.local/bin/nimblechonk -> $ROOT/build/nimblechonk"
+echo "  Config:  $CFG_FILE"
+echo "  Console: http://127.0.0.1:4001/  (JSON stats: /api/stats)"
+echo "  Start:   nimblechonk serve"
