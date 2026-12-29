@@ -54,12 +54,14 @@ class CpuPool {
             total_ = total;
             next_.store(0, std::memory_order_relaxed);
             done_.store(0, std::memory_order_relaxed);
+            in_flight_.store(nt_ - 1, std::memory_order_release);
             gen_++;
         }
         cv_.notify_all();
         run_local();
-        // Wait for all workers to finish their claimed items
-        while (done_.load(std::memory_order_acquire) < total) {
+        // Wait for all tasks AND all workers to exit run_local() before fn goes out of scope.
+        while (done_.load(std::memory_order_acquire) < total ||
+               in_flight_.load(std::memory_order_acquire) > 0) {
             std::this_thread::yield();
         }
     }
@@ -86,6 +88,7 @@ class CpuPool {
                 if (stop_) return;
             }
             run_local();
+            in_flight_.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
 
@@ -99,6 +102,7 @@ class CpuPool {
     int total_ = 0;
     std::atomic<int> next_{0};
     std::atomic<int> done_{0};
+    std::atomic<int> in_flight_{0};
 };
 
 void build_rope_2d_tables(int gh, int gw, int head_dim, f32 theta, std::vector<f32>& cos_out, std::vector<f32>& sin_out) {

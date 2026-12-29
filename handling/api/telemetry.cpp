@@ -111,8 +111,8 @@ void Telemetry::record_request(const std::string& cid, const char* endpoint,
     last_cache_mode = cache_mode;
     last_finish_reason = finish_reason;
 
-    if (n_gen > 0 && gen_tps > best_decode_tps) best_decode_tps = gen_tps;
-    if ((n_prompt - n_cached) > 0 && pre_tps > best_prefill_tps) best_prefill_tps = pre_tps;
+    if (n_gen >= 4 && t_gen >= 0.02 && gen_tps > best_decode_tps) best_decode_tps = gen_tps;
+    if ((n_prompt - n_cached) >= 16 && t_prefill >= 0.01 && pre_tps > best_prefill_tps) best_prefill_tps = pre_tps;
 
     total_requests++;
     total_prompt_tokens += (u64)n_prompt;

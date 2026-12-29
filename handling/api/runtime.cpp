@@ -889,13 +889,13 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             dflash->generate(*eng, tiers.get(), tok_id, /*has_last_tap=*/true, max_new - 1,
                              sp, smp, stops, [&](int tid) -> bool {
                 res.n_gen++;
-                if (tele && (res.n_gen == 1 || (res.n_gen & 15) == 0)) {
+                if (tele && (res.n_gen == 1 || res.n_gen == 4 || (res.n_gen & 15) == 0)) {
                     double dt = tg.sec();
-                    double ltps = dt > 0.0 ? (double)res.n_gen / dt : 0.0;
+                    double ltps = (res.n_gen >= 2 && dt >= 0.02) ? (double)res.n_gen / dt : 0.0;
                     std::lock_guard<std::mutex> lk(tele->mu);
                     tele->live_gen_tokens = res.n_gen;
                     tele->live_gen_s = dt;
-                    tele->live_decode_tps = ltps;
+                    if (ltps > 0.0) tele->live_decode_tps = ltps;
                     tele->live_tokens = (int)radix.kv_ids.size();
                 }
                 if (tid == eos_id) {
@@ -935,14 +935,14 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
 
     for (int step = 0; step < max_new; ++step) {
         res.n_gen++;
-        if (tele && (res.n_gen == 1 || (res.n_gen & 15) == 0)) {
+        if (tele && (res.n_gen == 1 || res.n_gen == 4 || (res.n_gen & 15) == 0)) {
             double dt = tg.sec();
-            double ltps = dt > 0.0 ? (double)res.n_gen / dt : 0.0;
+            double ltps = (res.n_gen >= 2 && dt >= 0.02) ? (double)res.n_gen / dt : 0.0;
             const auto st = tiers->stats();
             std::lock_guard<std::mutex> lk(tele->mu);
             tele->live_gen_tokens = res.n_gen;
             tele->live_gen_s = dt;
-            tele->live_decode_tps = ltps;
+            if (ltps > 0.0) tele->live_decode_tps = ltps;
             tele->live_tokens = (int)radix.kv_ids.size();
             tele->vram_hits = st.hits_vram;
             tele->ram_hits = st.hits_ram;
