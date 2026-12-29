@@ -4,8 +4,8 @@
 
 **Fast, lean, Linux-first native C++20/CUDA/AVX-512 inference engine & OpenAI server for full native MXFP4 Mistral 5 Nano 95B-A7B on consumer hardware.**
 
-- **Up to 213.4 tok/s** warm decode (**174–178 tok/s** C++20 code, **161.4 tok/s** non-speculative B=1), **512K (`2^19`) context** with **0 MiB GPU K/V**, and **1,804 tok/s** 30K prefill on **RTX 5070 Ti 16 GB + Ryzen 9 9900X + 30 GiB RAM + NVMe** — keeping all 14,336 routed MoE experts in **full native MXFP4** with zero 2-bit degradation.
-- Clean two-part architecture: **`core/`** (RHT-128 Blackwell NVFP4 GDP `wqkvg` + MXFP8 `wo`, optional RHT-64 6-bit `lm_head`, HorizonKV-style zero-copy PCIe host-mapped FP8 K/V + VRAM sparse indexer, `L2::evict_first` + Q8 `__dp4a` MXFP4 experts, Zen 5 AVX-512 `experts2.ncx`, `io_uring` `O_DIRECT`, exclusive 3-tier VRAM/RAM/NVMe paging, MTP B=2 & sub-ms Q8 DFlash2 speculative decoding, DuoAttention Sink+Window KV compaction) and **`handling/`** (YAML config, Hard+Soft CPU/RAM/VRAM guardrails, True Multi-Branch Compressed-Edge Radix Trie + System-Prompt Root Anchoring + NVMe Spillover, OpenAI streaming API on `:4001`, NemoChonk Strata web console).
+- **Up to 213.4 tok/s** warm decode (**174–178 tok/s** C++20 code, **161.4 tok/s** non-speculative B=1), **3,184 tok/s** 33K / **3,170 tok/s** 66K BF16 Tensor Core prefill, and **512K (`2^19`) context** on **RTX 5070 Ti 16 GB + Ryzen 9 9900X + 30 GiB RAM + NVMe** — keeping all 14,336 routed MoE experts in **full native MXFP4** with zero 2-bit degradation.
+- Clean two-part architecture: **`core/`** (runtime GPU-arch dispatched `gpu/{blackwell,ada,ampere}` BF16 Tensor Core prefill for MXFP4 experts + FP8/BF16/P12 dense + RHT-128 NVFP4 GDP `wqkvg` + MXFP8 `wo`, optional RHT-64 6-bit `lm_head`, progressive GDDR7 FP8 K/V with optional zero-copy PCIe `kv_host_kv` for 8–12 GB GPUs / 1M ctx, `L2::evict_first` + Q8 `__dp4a` MXFP4 experts, `cpu/{avx512,avx2}` `experts2.ncx`, `io_uring` `O_DIRECT`, exclusive 3-tier VRAM/RAM/NVMe paging, MTP B=2 & sub-ms Q8 DFlash2 speculative decoding, DuoAttention Sink+Window KV compaction) and **`handling/`** (YAML config, Hard+Soft CPU/RAM/VRAM guardrails, True Multi-Branch Compressed-Edge Radix Trie + System-Prompt Root Anchoring + restart-persistent Tier 1.5 NVMe Spillover, 12-worker OpenAI streaming API on `:4001`, live NemoChonk Strata web console).
 
 ---
 
@@ -37,15 +37,15 @@ Hardware: **AMD Ryzen 9 9900X** (12C/24T, Zen 5 AVX-512), **NVIDIA RTX 5070 Ti 1
 | *Earlier `dense_fp8` Default* (MXFP8 GDP, 256K VRAM KV) | Native MXFP4 experts + MXFP8 GDP | *202.2 peak / 157.8 code* | *256K ctx* | *2,821 VRAM + 7,782 RAM* |
 | *Standard `mmap` CPU/GPU Offload* (16 GB VRAM, 30 GiB RAM) | 2–3 bit requantized GGUF | *~5 – 35 tok/s* | Heavy page-cache thrash | Noticeable squared-ReLU quality loss |
 
-> **Note:** Default config quantizes GDP `wqkvg` with Random Hadamard-128 + Blackwell NVFP4 (`core.gdp_nvfp4: true`, keeping GDP `wo` in MXFP8), achieving **100.00% (`256/256`) Top-1 agreement** and **`0.00034` median KLD** (`0.0027` mean KLD, `+0.20%` PPL) vs canonical BF16 while freeing ~850 MiB VRAM. Zero-copy PCIe host-mapped FP8 K/V (`memory.kv_host_kv: true`) adds **`0.000000` extra KLD** while freeing all GPU K/V memory up to 512K–1M tokens. All 14,336 routed MoE experts stay full native MXFP4 and `lm_head` stays certified exact BF16 (`head2`).
+> **Note:** Default config quantizes GDP `wqkvg` with Random Hadamard-128 + Blackwell NVFP4 (`core.gdp_nvfp4: true`, keeping GDP `wo` in MXFP8), achieving **100.00% (`256/256`) Top-1 agreement** and **`0.00034` median KLD** (`0.0027` mean KLD, `+0.20%` PPL) vs canonical BF16 while freeing ~850 MiB VRAM. Progressive GDDR7 FP8 K/V (`memory.kv_host_kv: false`, `kv_grow: true`) uses only ~165 MB at 32K (~660 MB at 128K, reclaimed on reset) for **3,184 tok/s** prefill; set `memory.kv_host_kv: true` for zero-copy PCIe host-mapped K/V (`0 MiB` GPU K/V, `0.000000` extra KLD) on 8–12 GB GPUs or 1M-token contexts. All 14,336 routed MoE experts stay full native MXFP4 and `lm_head` stays certified exact BF16 (`head2`).
 
 ### Subsystem Benchmarks
 
 | Subsystem | Measured Result | Details |
 |---|---:|---|
-| **30K Context Layer-Major Prefill** | **1,804 tok/s** | 30.4K tokens ingested in 16.8 s via graded `io_uring` ring |
-| **Multi-Branch Radix Trie (`radix-rewind` / `msg-continue`)** | **< 2 ms rewind** | Compressed-edge trie + automatic system+tools `"root"` anchor + Tier 3.5 NVMe `O_DIRECT` spillover |
-| **Linux `io_uring` `O_DIRECT` Storage Engine** | **11.5 – 14.0 GiB/s** | Zero Linux page-cache double-buffering (`16/16` `t_linux_uring` pass) |
+| **33K / 66K Layer-Major Tensor Core Prefill** | **3,184 / 3,170 tok/s** | 33K in `10.39 s` / 66K in `20.84 s` (BF16 `mma.m16n8k16`, 100% verbatim buried-needle recall) |
+| **Multi-Branch Radix Trie (`msg-continue` / `nvme-msg-continue`)** | **1.07 s 33K NVMe restore** | Compressed-edge trie + `"root"` anchor + restart-persistent Tier 1.5 NVMe `O_DIRECT` spillover |
+| **Linux `io_uring` `O_DIRECT` Storage Engine** | **10.4 – 14.0 GiB/s** | Zero Linux page-cache double-buffering (`16/16` `t_linux_uring` pass) |
 | **DuoAttention Sink+Window KV Compaction (`--kv-window`)** | **Byte-exact D2D** | Preserves all 45 GDP recurrent states while bounding attention KV VRAM (`20/20` `t_radix_kv` pass) |
 
 ---
@@ -56,8 +56,8 @@ Hardware: **AMD Ryzen 9 9900X** (12C/24T, Zen 5 AVX-512), **NVIDIA RTX 5070 Ti 1
 nimblechonk/
 ├── core/                         # Part 1 — Pure high-speed inference ("goes brrrr")
 │   ├── platform/                 # Native Linux io_uring O_DIRECT, THP, CUDA/NVML/NVRTC dlopen
-│   ├── kernels/gpu/              # Blackwell CUDA NVRTC kernels (MXFP4 experts, mix11, batched head2, Q4/FP8 DFlash2)
-│   ├── kernels/cpu/              # Zen 5 AVX-512 masked vpshufb + VNNI dpbusd + compact_avx512
+│   ├── kernels/gpu/              # Runtime-dispatched GPU kernels: gpu/{blackwell,ada,ampere} + TC prefill + MXFP4/NVFP4/Q6/head2/DFlash2
+│   ├── kernels/cpu/              # Runtime-dispatched CPU SIMD kernels: cpu/{avx512,avx2} (VNNI dpbusd + compact_avx512)
 │   ├── expfile/                  # Compact AVX-512 arena (experts.ncx + experts2.ncx)
 │   ├── tier/                     # Exclusive 3-tier VRAM/RAM/SSD pager + online EMA/IDF active clustering
 │   ├── prefill/                  # Layer-major segmented prefill + graded io_uring ring
@@ -67,7 +67,7 @@ nimblechonk/
 │   ├── config/                   # Zero-dependency nested YAML config + CLI overrides
 │   ├── radix/                    # 5-tier Hybrid Radix State Cache + NVMe spillover + idle shedding
 │   ├── tokenizer/                # Tekken tokenizer + Mistral chat/tool-call streaming parser
-│   ├── api/                      # Bounded 4-thread OpenAI HTTP/SSE server (:4001) + live Telemetry
+│   ├── api/                      # 12-worker OpenAI HTTP/SSE server (:4001) + live prefill/decode Telemetry
 │   ├── web/                      # NemoChonk Strata single-file dashboard
 │   └── cli/                      # Unified CLI: serve | run | bench | sweep | topics-build | config
 ├── scripts/tune-linux.sh         # Safe bounded Linux limits, performance governor & IRQ steering
@@ -144,16 +144,18 @@ Every resource cap is YAML-configurable (`~/.config/nimblechonk/config.yaml`) an
 
 ```yaml
 memory:
-  ram_limit_gib: 24.0          # Hard ceiling on expert RAM arena
+  ram_limit_gib: 0.0           # 0 = auto (total system RAM - 4 GiB); >0 = explicit GiB cap
   ram_reserve_hard_gib: 3.0    # Hard /proc/meminfo MemAvailable floor
   ram_reserve_soft_gib: 4.0    # Soft floor (spills Radix checkpoints to NVMe when crossed)
   vram_reserve_hard_mb: 300.0  # NVML physical free VRAM hard floor
-  vram_reserve_soft_mb: 352.0  # Soft VRAM headroom target (2,899 VRAM expert slots on 16 GB)
+  vram_reserve_soft_mb: 352.0  # Soft VRAM headroom target (~2,950+ VRAM expert slots on 16 GB)
+  kv_host_kv: false            # false = fast GDDR7 progressive FP8 K/V (~165 MB @ 32K); true = zero-copy PCIe K/V
   kv_window: 0                 # Optional DuoAttention Sink+Window KV cap (0 = exact DSA; e.g. 16384 bounds KV VRAM)
   kv_sink: 64                  # Initial sink tokens preserved during kv_window compaction
 
 core:
-  dense_fp8: true              # MXFP8 GDP dense weights (+1.06 GB VRAM = +320 more hot MXFP4 experts)
+  gdp_nvfp4: true              # RHT-128 Blackwell NVFP4 GDP wqkvg + MXFP8 wo (100% Top-1, +850 MiB VRAM)
+  dense_fp8: true              # MXFP8 fallback for GDP dense weights
   mtp_spec: true               # Built-in MTP B=2 speculation (auto-disabled when dflash2.enabled)
   cpu_hard_cap_pct: 90         # Physical cores only (e.g. 10/12 on 9900X; ignores SMT)
   cpu_soft_cap_pct: 80         # Dynamic loadavg soft throttle
