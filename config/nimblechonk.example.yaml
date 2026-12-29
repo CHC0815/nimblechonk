@@ -100,4 +100,4 @@ server:
   host: "127.0.0.1"
   port: 4001
   default_max_tokens: 8192
-  web_dir: "handling/web"
+  web_dir: "handling/web-svelte/build"

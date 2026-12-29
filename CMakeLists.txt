@@ -19,6 +19,18 @@ set(NC_INCLUDES
     ${CMAKE_SOURCE_DIR}/core/prefill
 )
 
+# Capture short git commit hash when building inside a git checkout
+execute_process(
+    COMMAND git rev-parse --short HEAD
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE NC_GIT_COMMIT
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(NOT NC_GIT_COMMIT)
+    set(NC_GIT_COMMIT "linux")
+endif()
+
 # Common compiler flags
 set(NC_COMMON_FLAGS
     -O3
@@ -26,8 +38,8 @@ set(NC_COMMON_FLAGS
     -Wno-unused-function
     -Wno-unknown-pragmas
     -Wno-sign-compare
-    -DNC_COMMIT="linux"
-    -DNC_BUILD_TIME="2026-12-27"
+    -DNC_COMMIT="${NC_GIT_COMMIT}"
+    -DNC_BUILD_TIME="2026-12-29"
     -include ${CMAKE_SOURCE_DIR}/core/platform/crt_compat.h
 )
 
@@ -89,6 +101,8 @@ set(NC_HANDLING_SRCS
     handling/tokenizer/tekken.cpp
     handling/tokenizer/chat.cpp
     handling/api/telemetry.cpp
+    handling/api/http_proto.cpp
+    handling/api/runtime.cpp
     handling/api/http_server.cpp
 )
 

@@ -1,10 +1,13 @@
 // telemetry.cpp — Thread-safe live telemetry snapshot and logging ring buffer for NimbleChonk.
 #include "api/telemetry.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+
+#include "common/version.h"
 
 namespace nc {
 
@@ -143,9 +146,11 @@ std::string Telemetry::to_metrics_json() {
 
     s += "{";
     snprintf(buf, sizeof(buf),
+             "\"version\":\"%s\",\"commit\":\"%s\","
              "\"state\":\"%s\",\"model\":\"%s\",\"device\":\"%s\",\"gpu_arch\":\"%s\","
              "\"port\":%d,\"ctx_max\":%d,\"uptime_s\":%.2f,"
              "\"active_req_id\":\"%s\",\"queued\":%d,",
+             json_escape(build_version()).c_str(), json_escape(build_commit()).c_str(),
              json_escape(state).c_str(), json_escape(model_name).c_str(),
              json_escape(device_name).c_str(), json_escape(gpu_arch).c_str(),
              port, ctx_max, uptime_s,
@@ -217,21 +222,29 @@ std::string Telemetry::to_metrics_json() {
     }
     s += "],";
 
+    const u64 tier_total_hits = vram_hits + ram_hits + misses;
+    const double vram_hit_pct = tier_total_hits > 0 ? 100.0 * (double)vram_hits / (double)tier_total_hits : 0.0;
+    const double ram_hit_pct = tier_total_hits > 0 ? 100.0 * (double)ram_hits / (double)tier_total_hits : 0.0;
+    const double ssd_hit_pct = tier_total_hits > 0 ? 100.0 * (double)misses / (double)tier_total_hits : 0.0;
+    const double vram_used_gb = std::max(0.0, vram_total_gb - vram_free_gb);
+
     snprintf(buf, sizeof(buf),
              "\"tiers\":{\"n_managed\":%d,\"vram_slots\":%d,\"ram_slots\":%d,\"ssd_slots\":%d,"
              "\"vram_hits\":%llu,\"ram_hits\":%llu,\"misses\":%llu,"
+             "\"vram_hit_pct\":%.2f,\"ram_hit_pct\":%.2f,\"ssd_hit_pct\":%.2f,"
              "\"promotions\":%llu,\"evictions\":%llu,"
              "\"pf_used_ready\":%llu,\"pf_used_inflight\":%llu,"
              "\"ram_arena_gb\":%.2f,\"vram_dense_gb\":%.2f,\"vram_slab_gb\":%.2f,"
-             "\"kv_gb\":%.3f,\"vram_free_gb\":%.2f,\"vram_total_gb\":%.2f,"
+             "\"kv_gb\":%.3f,\"vram_used_gb\":%.2f,\"vram_free_gb\":%.2f,\"vram_total_gb\":%.2f,"
              "\"cpu_threads\":%d,\"cpu_kernel\":\"%s\","
              "\"expfile_active\":%s,\"expfile2_active\":%s,",
              n_managed, vram_slots, ram_slots, ssd_slots,
              (unsigned long long)vram_hits, (unsigned long long)ram_hits,
-             (unsigned long long)misses, (unsigned long long)promotions,
-             (unsigned long long)evictions,
+             (unsigned long long)misses,
+             vram_hit_pct, ram_hit_pct, ssd_hit_pct,
+             (unsigned long long)promotions, (unsigned long long)evictions,
              (unsigned long long)pf_used_ready, (unsigned long long)pf_used_inflight,
-             ram_arena_gb, vram_dense_gb, vram_slab_gb, kv_gb, vram_free_gb, vram_total_gb,
+             ram_arena_gb, vram_dense_gb, vram_slab_gb, kv_gb, vram_used_gb, vram_free_gb, vram_total_gb,
              cpu_threads, json_escape(cpu_kernel).c_str(),
              expfile_active ? "true" : "false", expfile2_active ? "true" : "false");
     s += buf;
@@ -261,12 +274,16 @@ std::string Telemetry::to_metrics_json() {
     }
     s += "]},";
 
+    const double ctx_used_pct = ctx_max > 0 ? 100.0 * (double)live_tokens / (double)ctx_max : 0.0;
+    const double disk_used_pct = disk_max_gb > 0.0 ? 100.0 * (disk_used_mb / 1024.0) / disk_max_gb : 0.0;
     snprintf(buf, sizeof(buf),
-             "\"cache\":{\"live_tokens\":%d,\"max_ctx\":%d,\"last_mode\":\"%s\",\"trie_nodes\":%zu,"
-             "\"disk_entries\":%zu,\"disk_used_mb\":%.1f,\"disk_max_gb\":%.1f,\"disk_hits\":%llu,"
+             "\"cache\":{\"live_tokens\":%d,\"max_ctx\":%d,\"ctx_used_pct\":%.2f,"
+             "\"last_mode\":\"%s\",\"last_miss_reason\":\"%s\",\"trie_nodes\":%zu,"
+             "\"disk_entries\":%zu,\"disk_used_mb\":%.1f,\"disk_max_gb\":%.1f,\"disk_used_pct\":%.2f,\"disk_hits\":%llu,"
              "\"checkpoints\":[",
-             live_tokens, ctx_max, json_escape(last_cache_mode).c_str(), trie_nodes,
-             disk_entries, disk_used_mb, disk_max_gb, (unsigned long long)disk_hits);
+             live_tokens, ctx_max, ctx_used_pct,
+             json_escape(last_cache_mode).c_str(), json_escape(last_miss_reason).c_str(), trie_nodes,
+             disk_entries, disk_used_mb, disk_max_gb, disk_used_pct, (unsigned long long)disk_hits);
     s += buf;
     for (size_t i = 0; i < checkpoints.size(); ++i) {
         const auto& ck = checkpoints[i];
@@ -286,12 +303,14 @@ std::string Telemetry::to_metrics_json() {
              vision_cache_entries, (unsigned long long)vision_encoded_total, vision_last_ms);
     s += buf;
 
+    const double cpu_used_pct = phys_cores_total > 0 ? 100.0 * (double)phys_cores_used / (double)phys_cores_total : 0.0;
+    const double ram_used_pct = ram_limit_gib > 0.0 ? 100.0 * ram_arena_gb / ram_limit_gib : 0.0;
     snprintf(buf, sizeof(buf),
-             "\"guardrails\":{\"ram_limit_gib\":%.1f,\"ram_hard_gib\":%.1f,\"ram_soft_gib\":%.1f,"
+             "\"guardrails\":{\"ram_limit_gib\":%.1f,\"ram_used_pct\":%.1f,\"ram_hard_gib\":%.1f,\"ram_soft_gib\":%.1f,"
              "\"ram_avail_gib\":%.2f,\"vram_hard_mb\":%.1f,\"vram_soft_mb\":%.1f,"
-             "\"cpu_hard_pct\":%d,\"cpu_soft_pct\":%d,\"phys_cores_used\":%d,\"phys_cores_total\":%d},",
-             ram_limit_gib, ram_hard_gib, ram_soft_gib, ram_avail_gib,
-             vram_hard_mb, vram_soft_mb, cpu_hard_pct, cpu_soft_pct,
+             "\"cpu_hard_pct\":%d,\"cpu_soft_pct\":%d,\"cpu_used_pct\":%.1f,\"phys_cores_used\":%d,\"phys_cores_total\":%d},",
+             ram_limit_gib, ram_used_pct, ram_hard_gib, ram_soft_gib, ram_avail_gib,
+             vram_hard_mb, vram_soft_mb, cpu_hard_pct, cpu_soft_pct, cpu_used_pct,
              phys_cores_used, phys_cores_total);
     s += buf;
 
@@ -308,11 +327,12 @@ std::string Telemetry::to_metrics_json() {
 
 std::string Telemetry::to_health_json() {
     std::lock_guard<std::mutex> lk(mu);
-    char buf[640];
+    char buf[768];
     snprintf(buf, sizeof(buf),
-             "{\"status\":\"ok\",\"state\":\"%s\",\"model\":\"%s\",\"vision\":%s,"
+             "{\"status\":\"ok\",\"version\":\"%s\",\"state\":\"%s\",\"model\":\"%s\",\"vision\":%s,"
              "\"vram_slots\":%d,\"ram_slots\":%d,"
              "\"vram_hits\":%llu,\"ram_hits\":%llu,\"misses\":%llu}",
+             json_escape(build_version()).c_str(),
              json_escape(state).c_str(), json_escape(model_name).c_str(),
              vision_enabled ? "true" : "false",
              vram_slots, ram_slots,

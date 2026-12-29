@@ -121,6 +121,7 @@ struct Telemetry {
     // Radix cache snapshot
     int live_tokens = 0;
     size_t trie_nodes = 0;
+    std::string last_miss_reason;
     std::vector<CkptInfo> checkpoints;
     size_t disk_entries = 0;
     double disk_used_mb = 0.0;

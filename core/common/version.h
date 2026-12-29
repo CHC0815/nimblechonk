@@ -1,18 +1,13 @@
-// version.h - the version of ChonkStream and the identity of a build (header only).
+// version.h - NimbleChonk product version and build identity (header only).
 //
 // NC_VERSION is the product version. NC_COMMIT (7 hex digits of the git commit, or "unknown") and NC_DIRTY (0 / 1:
-// the working tree had uncommitted changes) are passed by build.ps1 as -D options; without them they read "unknown"
+// the working tree had uncommitted changes) are passed by CMake as -D options; without them they read "unknown"
 // and 0. The kernel-source hash and the checkpoint identity are only known once the model is loaded: until then they
 // read "pending".
-//
-//   build_json(b)          {"version":"1.6.0","commit":"a1b2c3d","dirty":false,"kernel_hash":"5e6f7a8b9c0d1e2f",
-//                           "checkpoint_id":"0123456789abcdef","kv":"fp8","system_fingerprint":"nc-1.6.0-a1b2c3d-5e6f7a8b-fp8"}
-//   system_fingerprint(b)  "nc-" + version + "-" + commit + "-" + kernel_hash[0..8) + "-" + kv (the OpenAI field)
-//   version_line()         "nc 1.6.0 (commit a1b2c3d, clean)" (nc --version, nc version)
 #pragma once
 #include <string>
 
-#define NC_VERSION "1.6.0"
+#define NC_VERSION "1.2.1"
 #ifndef NC_COMMIT
 #define NC_COMMIT "unknown"
 #endif

@@ -16,6 +16,8 @@ export interface RequestStat {
 }
 
 export interface Metrics {
+	version?: string;
+	commit?: string;
 	state: Phase;
 	model: string;
 	device: string;
@@ -70,11 +72,14 @@ export interface Metrics {
 	cache: {
 		live_tokens: number;
 		max_ctx: number;
+		ctx_used_pct?: number;
 		last_mode: string;
+		last_miss_reason?: string;
 		trie_nodes: number;
 		disk_entries: number;
 		disk_used_mb: number;
 		disk_max_gb: number;
+		disk_used_pct?: number;
 		disk_hits: number;
 		checkpoints: { pos: number; hits: number; label: string; mb: number }[];
 	};

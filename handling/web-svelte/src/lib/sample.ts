@@ -33,6 +33,7 @@ const ram = [
 ];
 
 export const sample: Metrics = {
+	version: '1.2.1',
 	state: 'ready',
 	model: 'mistral-5-nano-heretic-mxfp4',
 	device: 'NVIDIA GeForce RTX 5070 Ti',
@@ -99,8 +100,8 @@ export const sample: Metrics = {
 		disk_hits: 4,
 		checkpoints: [
 			{ label: 'root', pos: 6041, hits: 3, mb: 30.2 },
-			{ label: 'turn-1', pos: 32768, hits: 2, mb: 163.8 },
-			{ label: 'turn-2', pos: 65536, hits: 1, mb: 327.7 }
+			{ label: 'turn-1', pos: 32768, hits: 2, mb: 30.2 },
+			{ label: 'turn-2', pos: 65536, hits: 1, mb: 30.2 }
 		]
 	},
 	vision: {

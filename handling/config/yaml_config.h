@@ -129,7 +129,7 @@ struct NimbleConfig {
         std::string host = "127.0.0.1";
         int port = 4001;
         int default_max_tokens = 8192;
-        std::string web_dir = "handling/web";
+        std::string web_dir = "handling/web-svelte/build";
         std::string api_key;                 // optional Bearer token (empty = open localhost)
     } server;
 };

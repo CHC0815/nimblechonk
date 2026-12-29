@@ -5,19 +5,17 @@
 **Fast, lean, Linux-first native C++20/CUDA/AVX-512 inference engine & OpenAI server for full native MXFP4 Mistral 5 Nano 95B-A7B on consumer hardware.**
 
 - **Up to 213.4 tok/s** warm decode (**174–178 tok/s** C++20 code, **161.4 tok/s** non-speculative B=1), **3,184 tok/s** 33K / **3,170 tok/s** 66K BF16 Tensor Core prefill, and **512K (`2^19`) context** on **RTX 5070 Ti 16 GB + Ryzen 9 9900X + 30 GiB RAM + NVMe** — keeping all 14,336 routed MoE experts in **full native MXFP4** with zero 2-bit degradation.
-- Clean two-part architecture: **`core/`** (runtime GPU-arch dispatched `gpu/{blackwell,ada,ampere}` BF16 Tensor Core prefill for MXFP4 experts + FP8/BF16/P12 dense + RHT-128 NVFP4 GDP `wqkvg` + MXFP8 `wo`, optional RHT-64 6-bit `lm_head`, progressive GDDR7 FP8 K/V with optional zero-copy PCIe `kv_host_kv` for 8–12 GB GPUs / 1M ctx, `L2::evict_first` + Q8 `__dp4a` MXFP4 experts, `cpu/{avx512,avx2}` `experts2.ncx`, `io_uring` `O_DIRECT`, exclusive 3-tier VRAM/RAM/NVMe paging, MTP B=2 & sub-ms Q8 DFlash2 speculative decoding, DuoAttention Sink+Window KV compaction) and **`handling/`** (YAML config, Hard+Soft CPU/RAM/VRAM guardrails, True Multi-Branch Compressed-Edge Radix Trie + System-Prompt Root Anchoring + restart-persistent Tier 1.5 NVMe Spillover, 12-worker OpenAI streaming API on `:4001`, live NemoChonk Strata web console).
+- Clean two-part architecture: **`core/`** (runtime GPU-arch dispatched `gpu/{blackwell,ada,ampere}` BF16 Tensor Core prefill for MXFP4 experts + FP8/BF16/P12 dense + RHT-128 NVFP4 GDP `wqkvg` + MXFP8 `wo`, optional RHT-64 6-bit `lm_head`, progressive GDDR7 FP8 K/V with optional zero-copy PCIe `kv_host_kv` for 8–12 GB GPUs / 1M ctx, `L2::evict_first` + Q8 `__dp4a` MXFP4 experts, `cpu/{avx512,avx2}` `experts2.ncx` + zero-VRAM CPU Pixtral ViT vision encoder, `io_uring` `O_DIRECT`, exclusive 3-tier VRAM/RAM/NVMe paging, MTP B=2 & sub-ms Q8 DFlash2 speculative decoding, DuoAttention Sink+Window KV compaction) and **`handling/`** (modular `http_proto` / `runtime` / `http_server` + YAML config, Hard+Soft CPU/RAM/VRAM guardrails, True Multi-Branch Compressed-Edge Radix Trie + Tier 1.25 Turn-Rewind + Identity-Checked Ancestor-Superseding NVMe Spillover, 12-worker OpenAI streaming API + `/api/stats` JSON on `:4001`, and a SvelteKit 5 web console).
 
 ---
 
-## NemoChonk Strata Console
+## Web Console & JSON Telemetry API
 
-![NemoChonk Strata Web Panel](assets/nemochonk-panel.png)
-
-Open `http://127.0.0.1:4001/` while `nimblechonk serve` is running for live telemetry:
-- **28×16 Expert Strata Grid** (Solar Orange = VRAM resident, Abyssal Cyan = RAM resident, Slate = NVMe SSD)
-- **Live Hard + Soft Guardrails Bar** (physical CPU cores, host RAM cap & OS reserve floor, GPU VRAM NVML floor, `experts2.ncx` status)
-- **Hybrid Radix + NVMe Spillover Cache Inspector** (`msg-continue`, `exact-prefix`, `radix-rewind`, `nvme-radix`)
-- Real-time decode/prefill sparklines, request log, and log ring buffer — single-file embedded HTML/JS with zero Node/Electron bloat.
+Open `http://127.0.0.1:4001/` while `nimblechonk serve` is running for the built-in SvelteKit 5 console (`handling/web-svelte/build`):
+- **Telemetry**: Live SSE stream (`GET /api/events`), decode/prefill throughput sparklines, stacked VRAM/RAM/CPU guardrail bars, 28-layer expert residency breakdown, CPU Pixtral vision status, and recent requests table with cache-mode pills (`msg-continue`, `radix-turn-rewind`, `radix-rewind`, `nvme-msg-continue`, `cold-reset`).
+- **Multimodal Chat**: Streaming `/v1/chat/completions` playground with collapsible reasoning, drag/drop/paste image attachments (0 MiB VRAM CPU Pixtral ViT), and live layer/prefill progress.
+- **Cache & Tokenizer**: Radix KV & NVMe spillover gauges, RAM checkpoints table, one-click Spill/Clear controls (`POST /api/cache/{spill,clear}`), and live `/v1/tokenize` counter.
+- **JSON Stats API**: All panel metrics, tier hit rates, guardrails, checkpoints, vision stats, and logs are exposed at `GET /api/stats` (and `/api/stats.json`, `/api/metrics`, `/api/metrics.json`).
 
 ---
 

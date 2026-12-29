@@ -2,11 +2,13 @@
 
 The static SvelteKit build (`build/`) is served directly from the NimbleChonk C++ HTTP server on `http://127.0.0.1:4001/`. All API calls use relative paths (e.g., `/api/events`, `/v1/chat/completions`).
 
-## 1. Live Telemetry Stream (SSE)
+## 1. Live Telemetry Stream (SSE) & JSON Stats
 - `GET /api/events`
   - Content-Type: `text/event-stream`
   - Emits `event: metrics` with JSON payload every `250 ms` while active (`state !== "ready"`) and `1000 ms` while idle.
-  - Fallback polling endpoint: `GET /api/metrics` (same JSON payload).
+- JSON snapshot endpoints (all return the exact same complete panel metrics JSON):
+  - `GET /api/stats` / `GET /api/stats.json`
+  - `GET /api/metrics` / `GET /api/metrics.json`
 
 ### Metrics JSON Schema
 ```json

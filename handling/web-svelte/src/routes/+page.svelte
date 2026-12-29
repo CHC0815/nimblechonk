@@ -50,7 +50,7 @@
 <header>
 	<div class="shell top">
 		<a class="brand row" href="#telemetry">
-			<img src="/mark.svg" width="34" height="31" alt="" />NimbleChonk
+			<img src="/nimblechonk-icon.png" width="34" height="26" alt="NimbleChonk" />NimbleChonk
 		</a>
 		<nav aria-label="Workspace">
 			{#each ids as id}
@@ -76,19 +76,25 @@
 								: 'Engine disconnected'}
 					</h3>
 					<p class="muted">
+						{#if metrics.version}NimbleChonk v{metrics.version} · {/if}
 						{connection.data
 							? 'Last update at ' + new Date(connection.updated).toLocaleTimeString() + '.'
 							: 'Showing a static sample until the local engine connects.'}
 						{#if !connection.online}
 							Retrying automatically.{/if}
 					</p>
-					<button
-						class="button"
-						onclick={() => connection.start()}
-						disabled={connection.mode === 'connecting'}
-					>
-						<Icon name="refresh" size={15} />Reconnect
-					</button>
+					<div class="row">
+						<button
+							class="button"
+							onclick={() => connection.start()}
+							disabled={connection.mode === 'connecting'}
+						>
+							<Icon name="refresh" size={15} />Reconnect
+						</button>
+						<a class="button" href="/api/stats" target="_blank" rel="noopener">
+							<Icon name="tokens" size={15} />JSON
+						</a>
+					</div>
 				</div>
 			{/if}
 		</div>

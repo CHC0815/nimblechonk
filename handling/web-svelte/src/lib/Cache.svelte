@@ -74,7 +74,10 @@
 			{@render meter(c.live_tokens, c.max_ctx, 'tokens', 0)}
 			<div class="spread bottom wrap">
 				<span>Trie nodes <b class="mono">{fmt(c.trie_nodes)}</b></span>
-				{#if c.last_mode}<span class={'badge ' + modeColor(c.last_mode)}>{c.last_mode}</span>{/if}
+				{#if c.last_mode}<span
+						class={'badge ' + modeColor(c.last_mode)}
+						title={c.last_miss_reason || undefined}>{c.last_mode}</span
+					>{/if}
 			</div>
 		</section>
 		<section class="panel">
