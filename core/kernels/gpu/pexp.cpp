@@ -23,6 +23,7 @@
 // 2^(s-1) (s <= 128) or two by 2^(s>>1) and 2^(s-(s>>1)-1) (s > 128) gives sign * mag * 2^(s-127), exact for every
 // representable result (subnormals included, NVRTC default = no flush-to-zero), +-inf beyond fp32, 0 for a zero code.
 #include "pexp.h"
+#include "arch_dispatch.h"
 #include <algorithm>
 #include <map>
 #include <mutex>
@@ -55,6 +56,181 @@ __device__ __forceinline__ float nib(u32 w, int k) {
 #endif
 }
 
+typedef unsigned short u16;
+
+__device__ __forceinline__ u32 f32x2_to_bf16x2_rn(float lo, float hi) {
+#if __CUDA_ARCH__ >= 800
+    u32 h2;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(h2) : "f"(lo), "f"(hi));
+    return h2;
+#else
+    u32 a = __float_as_uint(lo) + 0x7FFFu + ((__float_as_uint(lo) >> 16) & 1u);
+    u32 b = __float_as_uint(hi) + 0x7FFFu + ((__float_as_uint(hi) >> 16) & 1u);
+    return (a >> 16) | (b & 0xFFFF0000u);
+#endif
+}
+
+#if TC_PEXP && __CUDA_ARCH__ >= 800 && !DECODED && BUG == 0
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    u32 a0, u32 a1, u32 a2, u32 a3,
+    u32 b0, u32 b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int BM, int PH>
+__device__ __forceinline__ void gemm(const Tile* __restrict__ tiles, const int* __restrict__ trow,
+                                     const float* __restrict__ A, float* __restrict__ out, const float clamp, const int hoff) {
+    constexpr int N = PH == 1 ? HIDDEN : LATENT;
+    constexpr int K = PH == 1 ? LATENT : HIDDEN;
+    constexpr int AQ = BM / 16;
+    constexpr int STR = 40; // padded stride in u16 (80 bytes -> 16-byte aligned, zero bank conflicts)
+    constexpr int WM_T = (BM == 64) ? 2 : 1;
+    constexpr int WN_T = (BM == 16) ? 4 : 8;
+    __shared__ __align__(16) u16 As[2][BM * STR];
+    __shared__ __align__(16) u16 Bs[2][BN * STR];
+    const Tile tl = tiles[blockIdx.y];
+    const int n0 = blockIdx.x * BN;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, t4 = lane & 3;
+    const int wm0 = (BM == 64) ? (warp >> 1) * 32 : (BM == 32 ? (warp >> 1) * 16 : 0);
+    const int wn0 = (BM == 16) ? warp * 32 : (warp & 1) * 64;
+
+    const float* ap[AQ];
+#pragma unroll
+    for (int i = 0; i < AQ; ++i) {
+        const int q = tid + 128 * i, m = q >> 3, kq = q & 7;
+        if (m < tl.nrows) {
+            const size_t arow = PH == 1 ? (size_t)trow[tl.row0 + m] : (size_t)(tl.row0 + m - hoff);
+            ap[i] = A + arow * K + 4 * kq;
+        } else {
+            ap[i] = nullptr;
+        }
+    }
+    const int nb = n0 + tid;
+    const bool bok = nb < N;
+    const unsigned char* bc = (const unsigned char*)tl.rec + (PH == 1 ? (u64)0 : (u64)W2_OFF) + (size_t)(bok ? nb : 0) * (K / 2);
+    const unsigned char* bs = (const unsigned char*)tl.rec + (PH == 1 ? (u64)W1S_OFF : (u64)W2S_OFF) + (size_t)(bok ? nb : 0) * (K / 32);
+    float4 ra[AQ];
+    uint4 rb;
+    u32 rs;
+
+    auto gload = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < AQ; ++i) ra[i] = ap[i] ? *(const float4*)(ap[i] + k0) : make_float4(0.f, 0.f, 0.f, 0.f);
+        if (bok) { rb = *(const uint4*)(bc + k0 / 2); rs = bs[k0 / 32]; }
+        else { rb = make_uint4(0u, 0u, 0u, 0u); rs = 127u; }
+    };
+    auto sstore = [&](int buf) {
+#pragma unroll
+        for (int i = 0; i < AQ; ++i) {
+            const int q = tid + 128 * i, m = q >> 3, kq = q & 7;
+            *(uint2*)&As[buf][m * STR + 4 * kq] = make_uint2(
+                f32x2_to_bf16x2_rn(ra[i].x, ra[i].y),
+                f32x2_to_bf16x2_rn(ra[i].z, ra[i].w));
+        }
+        const u32 s = rs;
+        float fa, fb;
+        if (s <= 128u) { fa = __uint_as_float((s + 126u) << 23); fb = 1.0f; }
+        else { fa = __uint_as_float(((s >> 1) + 127u) << 23); fb = __uint_as_float((s - (s >> 1) + 126u) << 23); }
+        const u32 wv[4] = {rb.x, rb.y, rb.z, rb.w};
+        u32* bdst = (u32*)&Bs[buf][tid * STR];
+        if (fb == 1.0f) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const u32 v = wv[w];
+                *(uint4*)(bdst + 4 * w) = make_uint4(
+                    f32x2_to_bf16x2_rn(nib(v, 0) * fa, nib(v, 1) * fa),
+                    f32x2_to_bf16x2_rn(nib(v, 2) * fa, nib(v, 3) * fa),
+                    f32x2_to_bf16x2_rn(nib(v, 4) * fa, nib(v, 5) * fa),
+                    f32x2_to_bf16x2_rn(nib(v, 6) * fa, nib(v, 7) * fa));
+            }
+        } else {
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const u32 v = wv[w];
+                *(uint4*)(bdst + 4 * w) = make_uint4(
+                    f32x2_to_bf16x2_rn((nib(v, 0) * fa) * fb, (nib(v, 1) * fa) * fb),
+                    f32x2_to_bf16x2_rn((nib(v, 2) * fa) * fb, (nib(v, 3) * fa) * fb),
+                    f32x2_to_bf16x2_rn((nib(v, 4) * fa) * fb, (nib(v, 5) * fa) * fb),
+                    f32x2_to_bf16x2_rn((nib(v, 6) * fa) * fb, (nib(v, 7) * fa) * fb));
+            }
+        }
+    };
+
+    float acc[WM_T][WN_T][4];
+#pragma unroll
+    for (int mi = 0; mi < WM_T; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < WN_T; ++ni)
+            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+
+    gload(0);
+    sstore(0);
+    __syncthreads();
+    int cur = 0;
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        if (k0 + BK < K) gload(k0 + BK);
+#pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            u32 af[WM_T][4];
+#pragma unroll
+            for (int mi = 0; mi < WM_T; ++mi) {
+                const int rm = wm0 + 16 * mi + gid;
+                af[mi][0] = *(const u32*)&As[cur][rm * STR + ks + 2 * t4];
+                af[mi][1] = *(const u32*)&As[cur][(rm + 8) * STR + ks + 2 * t4];
+                af[mi][2] = *(const u32*)&As[cur][rm * STR + ks + 8 + 2 * t4];
+                af[mi][3] = *(const u32*)&As[cur][(rm + 8) * STR + ks + 8 + 2 * t4];
+            }
+#pragma unroll
+            for (int ni = 0; ni < WN_T; ++ni) {
+                const int rn = wn0 + 8 * ni + gid;
+                const u32 b0 = *(const u32*)&Bs[cur][rn * STR + ks + 2 * t4];
+                const u32 b1 = *(const u32*)&Bs[cur][rn * STR + ks + 8 + 2 * t4];
+#pragma unroll
+                for (int mi = 0; mi < WM_T; ++mi) {
+                    mma_m16n8k16_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                      af[mi][0], af[mi][1], af[mi][2], af[mi][3], b0, b1);
+                }
+            }
+        }
+        if (k0 + BK < K) {
+            cur ^= 1;
+            sstore(cur);
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < WM_T; ++mi) {
+        const int m_lo = wm0 + 16 * mi + gid;
+        const int m_hi = m_lo + 8;
+        float* o_lo = (m_lo < tl.nrows) ? (out + (size_t)(tl.row0 + m_lo - (PH == 1 ? hoff : 0)) * N) : nullptr;
+        float* o_hi = (m_hi < tl.nrows) ? (out + (size_t)(tl.row0 + m_hi - (PH == 1 ? hoff : 0)) * N) : nullptr;
+#pragma unroll
+        for (int ni = 0; ni < WN_T; ++ni) {
+            const int cn = n0 + wn0 + 8 * ni + 2 * t4;
+            if (cn < N) {
+                if (o_lo) {
+                    float v0 = acc[mi][ni][0], v1 = acc[mi][ni][1];
+                    if (PH == 1) { v0 = actf(v0, clamp); v1 = actf(v1, clamp); }
+                    *(float2*)(o_lo + cn) = make_float2(v0, v1);
+                }
+                if (o_hi) {
+                    float v2 = acc[mi][ni][2], v3 = acc[mi][ni][3];
+                    if (PH == 1) { v2 = actf(v2, clamp); v3 = actf(v3, clamp); }
+                    *(float2*)(o_hi + cn) = make_float2(v2, v3);
+                }
+            }
+        }
+    }
+}
+#else
 template <int BM, int PH>
 __device__ __forceinline__ void gemm(const Tile* __restrict__ tiles, const int* __restrict__ trow,
                                      const float* __restrict__ A, float* __restrict__ out, const float clamp, const int hoff) {
@@ -192,6 +368,7 @@ __device__ __forceinline__ void gemm(const Tile* __restrict__ tiles, const int* 
         }
     }
 }
+#endif
 
 #define KDEF(BMV) \
 extern "C" __global__ void __launch_bounds__(128) px_p1_##BMV(const Tile* t, const int* trow, const float* R, float* H, float clamp, int hoff) { gemm<BMV, 1>(t, trow, R, H, clamp, hoff); } \
@@ -505,9 +682,14 @@ static Module* pexp_module(int latent, int hidden, int mode, int bug) {
     const size_t w1s_off = (size_t)hidden * (latent / 2);
     const size_t w2_off = w1s_off + (size_t)hidden * (latent / 32);
     const size_t w2s_off = w2_off + (size_t)latent * (hidden / 2);
+    const GpuKernelProfile& prof = kernel_profile();
+    const char* env_tc = getenv("NC_PREFILL_TC");
+    const int tc_on = (env_tc && env_tc[0] == '0') ? 0 : prof.pexp_tc_default;
     std::vector<std::string> defs = {strf("LATENT=%d", latent), strf("HIDDEN=%d", hidden), strf("W1S_OFF=%zuull", w1s_off),
                                      strf("W2_OFF=%zuull", w2_off), strf("W2S_OFF=%zuull", w2s_off),
-                                     strf("DECODED=%d", mode == 1 ? 1 : 0), strf("BUG=%d", bug), strf("FLIPN=%d", FLIPN)};
+                                     strf("DECODED=%d", mode == 1 ? 1 : 0), strf("BUG=%d", bug), strf("FLIPN=%d", FLIPN),
+                                     strf("TC_PEXP=%d", tc_on)};
+    defs.insert(defs.end(), prof.nvrtc_defines.begin(), prof.nvrtc_defines.end());
     // One compiled module per (dimensions, variant), kept for the life of the process: cuda.h has no way to unload a
     // module, so compiling at every pexp_create would leak one module (and cost an NVRTC compilation) per bank, e.g.
     // per prompt when the ingestion engine sizes its bank to the prompt.

@@ -10,8 +10,8 @@
 #define NOMINMAX
 #include "expert_kernel.h"
 #include "expert_kernel_internal.h"
-#include "expert_kernel_avx512.h"
-#include "expert_kernel_avx2.h"
+#include "avx512/expert_kernel_avx512.h"
+#include "avx2/expert_kernel_avx2.h"
 #include "canon.h"
 #include "common/cpudispatch.h"
 

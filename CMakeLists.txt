@@ -13,6 +13,8 @@ endif()
 set(NC_INCLUDES
     ${CMAKE_SOURCE_DIR}/core/platform
     ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/core/kernels/cpu
+    ${CMAKE_SOURCE_DIR}/core/kernels/gpu
     ${CMAKE_SOURCE_DIR}/handling
     ${CMAKE_SOURCE_DIR}/core/prefill
 )
@@ -29,14 +31,14 @@ set(NC_COMMON_FLAGS
     -include ${CMAKE_SOURCE_DIR}/core/platform/crt_compat.h
 )
 
-# Apply per-file SIMD flags: *_avx2.cpp -> -march=x86-64-v3, everything else -> -march=native
+# Apply per-file SIMD flags: cpu/avx2/* -> -march=x86-64-v3, cpu/avx512/* -> -march=x86-64-v4 + VBMI/VNNI, else -march=native
 function(nc_apply_arch_flags target)
     get_target_property(srcs ${target} SOURCES)
     foreach(src ${srcs})
         get_filename_component(fname "${src}" NAME)
-        if(fname MATCHES "_avx2\\.cpp$")
+        if(src MATCHES "/avx2/" OR fname MATCHES "_avx2\\.cpp$")
             set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3")
-        elseif(fname MATCHES "_avx512\\.cpp$")
+        elseif(src MATCHES "/avx512/" OR fname MATCHES "_avx512\\.cpp$")
             set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v4;-mavx512vbmi;-mavx512vnni")
         else()
             set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=native")
@@ -58,7 +60,12 @@ file(GLOB NC_CORE_SRCS CONFIGURE_DEPENDS
     core/common/*.cpp
     core/load/*.cpp
     core/kernels/gpu/*.cpp
+    core/kernels/gpu/blackwell/*.cpp
+    core/kernels/gpu/ada/*.cpp
+    core/kernels/gpu/ampere/*.cpp
     core/kernels/cpu/*.cpp
+    core/kernels/cpu/avx512/*.cpp
+    core/kernels/cpu/avx2/*.cpp
     core/expfile/*.cpp
     core/tier/*.cpp
     core/prefill/*.cpp

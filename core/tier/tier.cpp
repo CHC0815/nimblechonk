@@ -17,7 +17,7 @@
 #include <type_traits>
 
 #include "kernels/cpu/compact.h"
-#include "kernels/cpu/compact_avx512.h"
+#include "kernels/cpu/avx512/compact_avx512.h"
 #include "expfile/expfile.h"
 #include "expfile/expfile2.h"
 #include "load/json.h"      // widen_path
@@ -2559,6 +2559,7 @@ void Tiers::finish_rows(const f32* const* r, int B, f32* y) {
     size_t remaining = I.miss.size();
     std::vector<int> landed;                                // misses whose read ended in this round
     while (remaining) {
+        I.warm_go();
         landed.clear();
         for (Req* q = I.wait_done(); q;) {
             Req* nx = q->next;
@@ -2589,18 +2590,25 @@ void Tiers::finish_rows(const f32* const* r, int B, f32* y) {
         }
         if (remaining == 0) I.pump();
         e0 = qpc();
-        for (int b = 0; b < B; b++) {
-            I.ev_rec.clear();
-            I.ev_out.clear();
-            for (int mi : landed) {
-                const Impl::Miss& m = I.miss[(size_t)mi];
-                auto add = [&](int rank) {
-                    if (rank / I.row_k == b) { I.ev_rec.push_back(I.ram_ptr(m.slot)); I.ev_out.push_back(y + (size_t)rank * L); }
-                };
-                add(m.rank);
-                for (const auto& d : I.dups) if ((int)d.second == mi) add(d.first);
-            }
-            if (!I.ev_rec.empty()) I.eval_rows(r[b], I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
+        // Deduplicate landed SSD misses across all B rows in one batch eval (streams each 3.2 MB expert ONCE!)
+        I.ev_rec.clear();
+        I.ev_out.clear();
+        int n_u = 0;
+        for (int mi : landed) {
+            const Impl::Miss& m = I.miss[(size_t)mi];
+            const int idx = n_u++;
+            I.ev_rec.push_back(I.ram_ptr(m.slot));
+            for (int j = 0; j < B; ++j) I.ev_out.push_back(nullptr);
+            auto add = [&](int rank) {
+                const int b = rank / I.row_k;
+                if (b >= 0 && b < B) I.ev_out[(size_t)idx * (size_t)B + (size_t)b] = y + (size_t)rank * L;
+            };
+            add(m.rank);
+            for (const auto& d : I.dups) if ((int)d.second == mi) add(d.first);
+        }
+        if (n_u > 0) {
+            I.eval_batch_start(r, B, I.ev_rec.data(), n_u, I.ev_out.data());
+            I.cpu.evaluate_each_join();
         }
         I.st.ms_eval += ticks_ms(qpc() - e0);
     }

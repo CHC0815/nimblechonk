@@ -1192,7 +1192,24 @@ void attn_trim(AttCore* a, int tokens) {
     bool synced = false;
     for (int x = 0; x < a->narr; x++) {
         CacheArr& r = a->arr[x];
-        if (r.host_mapped) continue;
+        if (r.host_mapped) {
+            // Reclaim pinned host K/V RAM when resetting context (tokens == 0) after a long 100K+ session!
+            const size_t min_bytes = (((size_t)4096 * r.stride) + 65535u) & ~(size_t)65535u;
+            if (tokens == 0 && r.host_p && r.committed > min_bytes * 2) {
+                if (!synced) { sync(); synced = true; }
+                dptr np = 0;
+                void* nh = alloc_mapped(min_bytes, &np);
+                free_pinned(r.host_p);
+                r.host_p = nh;
+                r.p = np;
+                r.committed = min_bytes;
+                if (a->o.fp8 && x == 0) { a->K = a->V = r.p; }
+                else if (!a->o.fp8 && x == 0) { a->K = r.p; }
+                else if (!a->o.fp8 && x == 1) { a->V = r.p; }
+                graphs_clear();
+            }
+            continue;
+        }
         size_t keep = r.chunks.size();
         while (keep > 1 && r.chunks[keep - 1].off >= (size_t)tokens * r.stride) keep--;
         if (keep == r.chunks.size()) continue;
@@ -1331,6 +1348,8 @@ void attn_reset(AttCore* a) {
                 r.host_p = alloc_mapped(nb, &r.p);
                 r.committed = nb;
                 if (a->o.fp8 && x == 0) { a->K = a->V = r.p; }
+                else if (!a->o.fp8 && x == 0) { a->K = r.p; }
+                else if (!a->o.fp8 && x == 1) { a->V = r.p; }
                 graphs_clear();
             }
         } else {

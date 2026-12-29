@@ -1889,27 +1889,31 @@ __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, 
 extern "C" {
 
 // Grid: (M, cols / B_RHT), Block: (B_RHT) — blockIdx.x=row avoids CUDA's 65,535 gridDim.y limit!
+// Warp-shuffle butterfly for stages 1..16 (zero shared memory & zero syncs), shared memory only for 32/64!
 __global__ void rht_rotate_f32(const float* __restrict__ X, int ldx, float* __restrict__ Y, int cols, int b_rht) {
     __shared__ float sh[128];
-    int tid = threadIdx.x;
-    int row = blockIdx.x;
-    int blk = blockIdx.y;
-    int c = blk * b_rht + tid;
-    sh[tid] = X[(size_t)row * (size_t)ldx + (size_t)c] * rht_sgn_dev(tid);
-    for (int len = 1; len < b_rht; len <<= 1) {
-        __syncthreads();
-        if (tid < (b_rht >> 1)) {
-            int g = tid / len;
-            int off = tid % len;
-            int i0 = g * (len << 1) + off;
-            int i1 = i0 + len;
-            float u = sh[i0], v = sh[i1];
-            sh[i0] = u + v;
-            sh[i1] = u - v;
-        }
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+    const int blk = blockIdx.y;
+    const int c = blk * b_rht + tid;
+    float v = X[(size_t)row * (size_t)ldx + (size_t)c] * rht_sgn_dev(tid);
+    // Intra-warp WHT butterfly (stages 1, 2, 4, 8, 16) purely in registers!
+    #pragma unroll
+    for (int len = 1; len < 32; len <<= 1) {
+        float peer = __shfl_xor_sync(0xFFFFFFFFu, v, len);
+        v = (tid & len) ? (peer - v) : (v + peer);
     }
+    sh[tid] = v;
     __syncthreads();
-    Y[(size_t)row * (size_t)cols + (size_t)c] = sh[tid] * rsqrtf((float)b_rht);
+    // Cross-warp stages (len = 32, and len = 64 when b_rht == 128)
+    for (int len = 32; len < b_rht; len <<= 1) {
+        float peer = sh[tid ^ len];
+        v = (tid & len) ? (peer - v) : (v + peer);
+        __syncthreads();
+        sh[tid] = v;
+        __syncthreads();
+    }
+    Y[(size_t)row * (size_t)cols + (size_t)c] = v * rsqrtf((float)b_rht);
 }
 
 __global__ void mv_nvfp4_b1(const u8* W, const u8* S, const float* X, float* Y, int rows, int cols, int R, float gs, int act, float clamp) { mv_nvfp4_core<1>(W, S, X, Y, rows, cols, R, gs, act, clamp); }

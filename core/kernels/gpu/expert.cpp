@@ -769,13 +769,14 @@ extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const floa
     }
     if (n_act == 0) return;
 
-    // Quantize ONLY active inputs for this expert to 1-digit Q8_0 (3x fewer regs & dp4a ops, cos > 0.99998)
-    int dE[MAXB_G][4], dO[MAXB_G][4];
-    float hs[MAXB_G];
+    // Quantize ONLY active inputs for this expert to 1-digit Q8_0 in __shared__ (eliminates 256 B/thr local-memory spill!)
+    __shared__ int s_dE[MAXB_G][32][4];
+    __shared__ int s_dO[MAXB_G][32][4];
+    __shared__ float s_hs[MAXB_G][32];
     for (int ai = 0; ai < n_act; ++ai) {
         const int m = act_m[ai];
-        hs[ai] = 0.0f;
-        for (int q = 0; q < 4; ++q) { dE[ai][q] = 0; dO[ai][q] = 0; }
+        s_hs[ai][lane] = 0.0f;
+        for (int q = 0; q < 4; ++q) { s_dE[ai][lane][q] = 0; s_dO[ai][lane][q] = 0; }
         if (!active) continue;
         const float* rm = r + (size_t)m * (size_t)rstride + 32 * lane;
         float xr[32];
@@ -784,7 +785,7 @@ extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const floa
         float inv_s = 0.0f;
         if (mx > 0.0f && mx <= 3.4028234663852886e38f) {
             inv_s = 127.0f / mx;
-            hs[ai] = (mx / 127.0f) * 0.5f; // *0.5 because w2bytes stores 2*w
+            s_hs[ai][lane] = (mx / 127.0f) * 0.5f; // *0.5 because w2bytes stores 2*w
         }
         int d[32];
         for (int i = 0; i < 32; ++i) {
@@ -794,10 +795,11 @@ extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const floa
             d[i] = (int)v;
         }
         for (int q = 0; q < 4; ++q) {
-            dE[ai][q] = (int)((u32)(d[8 * q] & 255) | ((u32)(d[8 * q + 2] & 255) << 8) | ((u32)(d[8 * q + 4] & 255) << 16) | ((u32)(d[8 * q + 6] & 255) << 24));
-            dO[ai][q] = (int)((u32)(d[8 * q + 1] & 255) | ((u32)(d[8 * q + 3] & 255) << 8) | ((u32)(d[8 * q + 5] & 255) << 16) | ((u32)(d[8 * q + 7] & 255) << 24));
+            s_dE[ai][lane][q] = (int)((u32)(d[8 * q] & 255) | ((u32)(d[8 * q + 2] & 255) << 8) | ((u32)(d[8 * q + 4] & 255) << 16) | ((u32)(d[8 * q + 6] & 255) << 24));
+            s_dO[ai][lane][q] = (int)((u32)(d[8 * q + 1] & 255) | ((u32)(d[8 * q + 3] & 255) << 8) | ((u32)(d[8 * q + 5] & 255) << 16) | ((u32)(d[8 * q + 7] & 255) << 24));
         }
     }
+    __syncwarp();
 
     const int r0 = rg * R1, rn = min(R1, HIDDEN - r0);
     for (int rl = 0; rl < rn; rl += RU1) {
@@ -822,10 +824,10 @@ extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const floa
                 if (active) {
                     int D = 0;
                     for (int q = 0; q < 4; ++q) {
-                        D = __dp4a((int)e[q], dE[ai][q], D);
-                        D = __dp4a((int)o[q], dO[ai][q], D);
+                        D = __dp4a((int)e[q], s_dE[ai][lane][q], D);
+                        D = __dp4a((int)o[q], s_dO[ai][lane][q], D);
                     }
-                    a = __fmul_rn(__int2float_rn(D), hs[ai]);
+                    a = __fmul_rn(__int2float_rn(D), s_hs[ai][lane]);
                 }
                 red[ai][u][lane] = make_float2(a, s);
             }

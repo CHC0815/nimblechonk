@@ -3756,6 +3756,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     po.retain_share = o.retain_tokens <= 0 || n < o.retain_tokens ? 0.0 : n < 8192 ? 1.0 / 3 : 2.0 / 3;
     po.verbose = o.verbose;
     po.debug_vram_taken = o.debug_vram_taken;
+    if (const char* ep = getenv("NC_PREFILL_PROFILE"); ep && ep[0] == '1') po.profile = true;
     // 3. segment (never the module's automatic one)
     const int seg_max = std::max(1, o.seg_max);
     int T = o.segment > 0 ? std::min(o.segment, n) : n <= seg_max ? n : (n + (n + seg_max - 1) / seg_max - 1) / ((n + seg_max - 1) / seg_max);
@@ -4214,6 +4215,11 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
                 n, st.sec, n / std::max(1e-9, st.sec), st.sec_pass, st.sec_prepare, st.sec_after, st.segments, st.segment, st.bank_sets,
                 (unsigned long long)st.rec_vram, (unsigned long long)st.rec_ram, (unsigned long long)st.rec_ssd, st.bytes_read / 1e9, st.sec_wait_reads,
                 st.sec_gpu_idle_reads, st.sec_decode, st.sec_route, st.sec_host, st.slab_before, st.slab_during, st.slab_after, st.vram_min_free / 1e9);
+    if (opt_.verbose && po.profile)
+        fprintf(stderr, "ingest profile: embed=%.2fs dense=%.2fs gdp=%.2fs attn=%.2fs experts=%.2fs eltwise=%.2fs route=%.2fs reads=%.2fs other=%.2fs\n",
+                ps.sec_kind[prefill::K_EMBED], ps.sec_kind[prefill::K_DENSE], ps.sec_kind[prefill::K_GDP],
+                ps.sec_kind[prefill::K_ATTN], ps.sec_kind[prefill::K_EXPERTS], ps.sec_kind[prefill::K_ELTWISE],
+                ps.sec_kind[prefill::K_ROUTE], ps.sec_kind[prefill::K_READS], ps.sec_kind[prefill::K_OTHER]);
     if (opt_.verbose && st.parked)
         fprintf(stderr, "ingest: %d parked attention caches: %.2f GB copied in %.2f s of GPU time (%.1f GB/s); parked in %.2f s, brought back in %.2f s\n", st.parked,
                 st.park_bytes / 1e9, st.sec_park_copy, st.park_bytes / 1e9 / std::max(1e-9, st.sec_park_copy), st.sec_park_in, st.sec_park_out);

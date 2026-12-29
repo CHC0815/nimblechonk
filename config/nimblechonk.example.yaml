@@ -18,7 +18,7 @@ memory:
   kv_window: 0                 # DuoAttention Sink+Window KV cap (0 = off / exact DSA; e.g. 16384 bounds KV VRAM)
   kv_sink: 64                  # Number of initial sink tokens preserved when kv_window compacts KV
   kv_fp8: true
-  kv_host_kv: true             # HorizonKV-style Zero-Copy PCIe Host-Mapped FP8 K/V + VRAM Sparse Indexer (0 MiB GPU K/V!)
+  kv_host_kv: false            # Optional zero-copy PCIe host-mapped FP8 K/V (false = fast GDDR7 progressive VRAM K/V: ~165 MB @ 32K)
   iq_fp8: true
   kv_grow: true
   lock_memory: true
@@ -46,7 +46,7 @@ core:
   thread_placement: true
   emb_cache: 32768
   mix0_cache: 1024
-  ingest_min_tokens: 150
+  ingest_min_tokens: 384
   ingest_keep_ram_gb: 3.0
 
 platform:

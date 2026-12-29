@@ -738,6 +738,70 @@ void Prefill::Impl::run(const Request& rq) {
         fprintf(stderr, "prefill: %d tokens at %d: %d segment(s) of %d, micro-batch %d, pexp chunk %d; module VRAM planned %.1f MB, %.1f MB free\n", rq.n,
                 rq.pos0, pl.n_segments, T, m, C, pl.vram_total / 1048576.0, gpu::mem_free() / 1048576.0);
 
+    // Persistent routing worker pool (eliminates ~25,000 per-micro-batch OS thread spawns per 64K prefill!)
+    struct RoutePool {
+        std::vector<std::thread> th;
+        std::mutex mu;
+        std::condition_variable cv, done_cv;
+        std::function<void(int, int)> fn;
+        int n_active = 0;
+        int remaining = 0;
+        uint64_t gen = 0;
+        bool stop = false;
+        explicit RoutePool(int max_t) {
+            const int nw = std::max(0, max_t - 1); // caller runs worker 0
+            th.reserve((size_t)nw);
+            for (int t = 1; t <= nw; ++t) {
+                th.emplace_back([this, t] {
+                    nc_platform_unpin_thread();
+                    uint64_t my_gen = 0;
+                    for (;;) {
+                        std::function<void(int, int)> job;
+                        int nt = 1;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [&] { return stop || gen != my_gen; });
+                            if (stop) return;
+                            my_gen = gen;
+                            if (t >= n_active) continue;
+                            job = fn;
+                            nt = n_active;
+                        }
+                        job(t, nt);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (--remaining == 0) done_cv.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+        ~RoutePool() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+                cv.notify_all();
+            }
+            for (auto& x : th) if (x.joinable()) x.join();
+        }
+        void run(int nt, const std::function<void(int, int)>& f) {
+            nt = std::max(1, std::min(nt, (int)th.size() + 1));
+            if (nt == 1) { f(0, 1); return; }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                fn = f;
+                n_active = nt;
+                remaining = nt - 1;
+                gen++;
+                cv.notify_all();
+            }
+            f(0, nt);
+            std::unique_lock<std::mutex> lk(mu);
+            done_cv.wait(lk, [&] { return remaining == 0; });
+        }
+    };
+    RoutePool rpool(has_moe ? std::max(1, o.route_threads) : 1);
+
     // ---- allocations (all checked against the reserve)
     S = alloc((size_t)T * 3 * H * 4, "streams S");
     if (has_moe) {
@@ -974,17 +1038,13 @@ void Prefill::Impl::run(const Request& rq) {
                     const f32* lgk = lgp[kk & 1];
                     const int r0 = kk * m;
                     const int nt = std::max(1, std::min(o.route_threads, mr / 64));
-                    std::vector<std::thread> th;
-                    for (int t = 0; t < nt; t++)
-                        th.emplace_back([&, t] {
-                            nc_platform_unpin_thread();
-                            for (int i = r0 + t; i < r0 + mr; i += nt) {
-                                memcpy(lg_host.data() + (size_t)i * E, lgk + (size_t)(i - r0) * E, (size_t)E * 4);
-                                route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
-                                           w_host.data() + (size_t)i * K);
-                            }
-                        });
-                    for (auto& x : th) x.join();
+                    rpool.run(nt, [&](int t, int nthreads) {
+                        for (int i = r0 + t; i < r0 + mr; i += nthreads) {
+                            memcpy(lg_host.data() + (size_t)i * E, lgk + (size_t)(i - r0) * E, (size_t)E * 4);
+                            route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
+                                       w_host.data() + (size_t)i * K);
+                        }
+                    });
                     if (o.fault == 15 && fb)
                         for (size_t i = (size_t)r0 * K; i < (size_t)(r0 + mr) * K; i++) w_host[i] = w_host[i] / c.routed_scale;
                     if (rq.route_hook)
@@ -1065,15 +1125,11 @@ void Prefill::Impl::run(const Request& rq) {
                 Timer tr;
                 const f32* bias = k.rbias && !k.rbias->empty() ? k.rbias->data() : nullptr;
                 const int nt = std::max(1, std::min(o.route_threads, Ts / 64));
-                std::vector<std::thread> th;
-                for (int t = 0; t < nt; t++)
-                    th.emplace_back([&, t] {
-                        nc_platform_unpin_thread();
-                        for (int i = t; i < Ts; i += nt)
-                            route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
-                                       w_host.data() + (size_t)i * K);
-                    });
-                for (auto& x : th) x.join();
+                rpool.run(nt, [&](int t, int nthreads) {
+                    for (int i = t; i < Ts; i += nthreads)
+                        route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
+                                   w_host.data() + (size_t)i * K);
+                });
                 if (o.fault == 15 && fb)
                     for (size_t i = 0; i < (size_t)Ts * K; i++) w_host[i] = w_host[i] / c.routed_scale;
                 if (rq.route_hook)
@@ -1237,15 +1293,15 @@ void Prefill::Impl::run(const Request& rq) {
                         if (!k.wdb.w && k.wqkvg.rows != d.qkvg_cols() + d.db_cols()) die("prefill: block %d: wdb is absent and wqkvg has %d rows, not %d + %d", b, k.wqkvg.rows, d.qkvg_cols(), d.db_cols());
                         auto inputs = [&](dptr x, dptr yq, int ldq, dptr yd, int ldd, int rows) {
                             prod(k.wqkvg, 0, d.qkvg_cols(), x, H, yq, ldq, rows);
-                            if (k.wdb.w) prod(k.wdb, 0, d.db_cols(), x, H, yd, ldd, rows);
-                            else prod(k.wqkvg, d.qkvg_cols(), d.db_cols(), x, H, yd, ldd, rows);     // the engine's fuse_db layout: wdb's rows are behind wqkvg's own
+                            if (k.wdb.w) prod(k.wdb, 0, d.db_cols(), x, H, yd, ldd, rows, gpu::GEMM_SAME_X);
+                            else prod(k.wqkvg, d.qkvg_cols(), d.db_cols(), x, H, yd, ldd, rows, gpu::GEMM_SAME_X);     // the engine's fuse_db layout: wdb's rows are behind wqkvg's own
                         };
                         const Fold f = b == 0 ? fold[(size_t)kk] : Fold();
                         if (state_only(kk)) {              // columns: queries | keys | values | output gate
                             const int r0 = d.heads * d.dk;
                             prod(k.wqkvg, r0, d.channels() - r0, aX, H, qkvg + (dptr)((size_t)r0 * 4), d.qkvg_cols(), mr);
-                            if (k.wdb.w) prod(k.wdb, 0, d.db_cols(), aX, H, db, d.db_cols(), mr);
-                            else prod(k.wqkvg, d.qkvg_cols(), d.db_cols(), aX, H, db, d.db_cols(), mr);
+                            if (k.wdb.w) prod(k.wdb, 0, d.db_cols(), aX, H, db, d.db_cols(), mr, gpu::GEMM_SAME_X);
+                            else prod(k.wqkvg, d.qkvg_cols(), d.db_cols(), aX, H, db, d.db_cols(), mr, gpu::GEMM_SAME_X);
                         } else if (f.fresh < 0) inputs(aX, qkvg, d.qkvg_cols(), db, d.db_cols(), mr);
                         else {
                             if (f.fresh) {

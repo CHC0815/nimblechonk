@@ -5,8 +5,8 @@
 #include "compact.h"
 #include "canon.h"
 #include "expert_kernel.h"
-#include "compact_avx512.h"
-#include "cpuexp_avx2.h"
+#include "avx512/compact_avx512.h"
+#include "avx2/cpuexp_avx2.h"
 #include "common/cpudispatch.h"
 
 #include <windows.h>

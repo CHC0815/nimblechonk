@@ -26,6 +26,7 @@
 #include <thread>
 
 #include "common/program_dir.h"
+#include "kernels/gpu/arch_dispatch.h"
 #include "kernels/gpu/cuda.h"
 #include "kernels/gpu/expert.h"
 #include "kernels/gpu/graph.h"
@@ -417,6 +418,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
 
     gpu::init();
     if (eo.verbose) {
+        server_log("gpu kernels: %s", gpu::kernel_profile_desc().c_str());
         server_log("kernel cache: %s", gpu::kernel_cache_desc().c_str());
         server_log("dense weights: 12-bit packing %s", cfg.core.pack12 ? "ON" : "off");
         server_log("vram guardrails: hard floor %.0f MiB (NVML), soft reserve %.0f MiB",

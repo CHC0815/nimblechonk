@@ -4,8 +4,8 @@
 // at run time via CPUID + XCR0 (src/common/cpudispatch.h).
 #include "cpuexp.h"
 
-#include "cpuexp_avx512.h"
-#include "cpuexp_avx2.h"
+#include "avx512/cpuexp_avx512.h"
+#include "avx2/cpuexp_avx2.h"
 #include "expert_kernel.h"
 #include "canon.h"
 #include "common/cpudispatch.h"

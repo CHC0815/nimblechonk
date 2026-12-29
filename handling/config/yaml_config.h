@@ -28,7 +28,7 @@ struct NimbleConfig {
         int kv_window = 0;                   // DuoAttention Sink+Window KV cap (0 = off / full DSA; e.g. 16384 bounds KV VRAM)
         int kv_sink = 64;                    // Attention sink tokens preserved at pos 0 when kv_window > 0
         bool kv_fp8 = true;
-        bool kv_host_kv = true;              // HorizonKV-style Zero-Copy PCIe Host-Mapped FP8 K/V + VRAM Sparse Indexer (0 MiB GPU K/V!)
+        bool kv_host_kv = false;             // Optional zero-copy PCIe host-mapped FP8 K/V (saves VRAM on 8-12GB GPUs, slower prefill)
         bool iq_fp8 = true;
         bool kv_grow = true;
         bool lock_memory = true;
