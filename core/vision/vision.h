@@ -52,12 +52,14 @@ class VisionEncoder {
     const char* kernel_name() const;
 
     // Runs the full vision tower + projector on CPU and returns [merged_h * merged_w][text_dim] fp32 embeddings.
-    // Optional `cancel` callback is polled between ViT layers; if it returns true, returns an empty EncodedImage.
-    EncodedImage encode(const PreprocessedImage& img, const std::function<bool()>& cancel = nullptr);
+    // Optional `cancel` callback is polled between ViT layers; optional `on_layer(done, total)` reports progress.
+    EncodedImage encode(const PreprocessedImage& img, const std::function<bool()>& cancel = nullptr,
+                        const std::function<void(int, int)>& on_layer = nullptr);
 
     // Convenience: decode raw image bytes (PNG/JPEG/WebP/BMP) -> preprocess -> encode on CPU.
     bool encode_bytes(const u8* data, size_t len, EncodedImage& out, std::string* err = nullptr,
-                      const std::function<bool()>& cancel = nullptr);
+                      const std::function<bool()>& cancel = nullptr,
+                      const std::function<void(int, int)>& on_layer = nullptr);
 
   private:
     Checkpoint ck_;

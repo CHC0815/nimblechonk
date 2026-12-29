@@ -88,7 +88,7 @@ dflash2:
 radix:
   enabled: true
   msg_continue: true
-  max_checkpoints: 8           # ~30.2 MB host RAM per GDP mixer-state checkpoint
+  max_checkpoints: 12          # ~30.2 MB host RAM per GDP mixer-state checkpoint
   min_checkpoint_tokens: 64
   checkpoint_stride: 128
   disk_spillover: true         # Tier 3.5 NVMe session spillover (O_DIRECT + CRC) across repo/conv resets

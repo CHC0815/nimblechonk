@@ -344,6 +344,7 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     if (key == "server.port") return need_int(c.server.port);
     if (key == "server.default_max_tokens") return need_int(c.server.default_max_tokens);
     if (key == "server.web_dir") return need_str(c.server.web_dir);
+    if (key == "server.api_key") return need_str(c.server.api_key);
 
     err = "unknown config key '" + key + "'";
     return false;
@@ -623,6 +624,7 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("port")) cfg.server.port = as_int("port");
     if (has("max-tokens")) cfg.server.default_max_tokens = as_int("max-tokens");
     if (has("web-dir")) cfg.server.web_dir = expand_yaml_string(str("web-dir"));
+    if (has("api-key")) cfg.server.api_key = str("api-key");
 }
 
 std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_note) {

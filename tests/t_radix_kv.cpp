@@ -8,9 +8,12 @@
 #include <string>
 #include <vector>
 
+#include "api/http_server.h"
 #include "config/yaml_config.h"
 #include "kernels/gpu/attn.h"
 #include "kernels/gpu/cuda.h"
+#include "radix/radix_cache.h"
+#include "vision/img_decode.h"
 
 using namespace nc;
 
@@ -122,6 +125,54 @@ core:
           "yaml_config: round-trip dump->parse");
 }
 
+static void test_handling_and_radix_helpers() {
+    // 1. StopFilter holdback across streaming chunks (never leaks partial stop prefix)
+    {
+        StopFilter sf({"</END>", "STOP"});
+        std::string out;
+        out += sf.push("Hello ");
+        out += sf.push("world</E");
+        check(!sf.hit && out == "Hello wor", "StopFilter: holds back partial stop suffix");
+        out += sf.push("ND>trailing");
+        check(sf.hit && out == "Hello world", "StopFilter: truncates cleanly at stop without leak");
+        out += sf.flush();
+        check(out == "Hello world", "StopFilter: flush after hit returns empty");
+    }
+    {
+        StopFilter sf({"</END>"});
+        std::string out;
+        out += sf.push("Clean </E");
+        out += sf.push("xit text");
+        out += sf.flush();
+        check(!sf.hit && out == "Clean </Exit text", "StopFilter: flushes non-matching prefix cleanly");
+    }
+
+    // 2. Semantic JSON equivalence in same_tool_calls (reordered keys, whitespace, "" == "{}")
+    {
+        std::vector<ToolCall> a = {{"read", "{\"path\": \"/a/b.txt\", \"limit\": 100}"}};
+        std::vector<ToolCall> b = {{"read", "{\"limit\":100,\"path\":\"/a/b.txt\"}"}};
+        std::vector<ToolCall> c = {{"read", "{\"limit\":200,\"path\":\"/a/b.txt\"}"}};
+        std::vector<ToolCall> d = {{"web",  "{\"limit\":100,\"path\":\"/a/b.txt\"}"}};
+        std::vector<ToolCall> e1 = {{"ping", ""}};
+        std::vector<ToolCall> e2 = {{"ping", "{ }"}};
+        check(same_tool_calls(a, b), "same_tool_calls: key-order & whitespace invariant");
+        check(!same_tool_calls(a, c), "same_tool_calls: detects value mismatch");
+        check(!same_tool_calls(a, d), "same_tool_calls: detects tool name rewrite");
+        check(same_tool_calls(e1, e2), "same_tool_calls: treats empty args == '{}'");
+    }
+
+    // 3. Base64 & data-URL parser
+    {
+        std::string mime, err;
+        std::vector<u8> bytes;
+        bool ok = vision::parse_data_url("data:image/png;base64,SGVsbG8=", mime, bytes, &err);
+        check(ok && mime == "image/png" && bytes.size() == 5 && memcmp(bytes.data(), "Hello", 5) == 0,
+              "vision::parse_data_url: decodes valid base64 data URI");
+        check(!vision::parse_data_url("https://example.com/a.png", mime, bytes, &err),
+              "vision::parse_data_url: rejects non-data URLs cleanly");
+    }
+}
+
 int main() {
     gpu::init();
     // Non-overlapping compaction (sink=16, tail=64, len=300 -> src_tail0=236 > 80)
@@ -133,6 +184,7 @@ int main() {
     // Zero sink edge case
     test_attn_compact(true,  200, 0, 128, "FP8 zero-sink");
     test_yaml_config();
+    test_handling_and_radix_helpers();
 
     printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

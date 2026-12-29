@@ -25,6 +25,52 @@
 
 namespace nc {
 
+// Streaming & non-streaming stop-sequence holdback filter:
+// Holds back at most (max_stop_len - 1) trailing bytes so stop sequences NEVER leak over SSE or into final content.
+struct StopFilter {
+    std::vector<std::string> stops;
+    size_t max_len = 0;
+    std::string pending;
+    bool hit = false;
+
+    explicit StopFilter(std::vector<std::string> s = {}) : stops(std::move(s)) {
+        for (const auto& st : stops) max_len = std::max(max_len, st.size());
+    }
+
+    // Feed a new text chunk. Returns confirmed safe-to-emit text; sets `hit = true` if a stop sequence matched.
+    std::string push(std::string_view piece) {
+        if (hit || piece.empty()) return {};
+        if (stops.empty()) return std::string(piece);
+        pending.append(piece.data(), piece.size());
+        size_t best_pos = std::string::npos;
+        for (const auto& st : stops) {
+            if (st.empty()) continue;
+            size_t pos = pending.find(st);
+            if (pos != std::string::npos && pos < best_pos) best_pos = pos;
+        }
+        if (best_pos != std::string::npos) {
+            hit = true;
+            std::string emit = pending.substr(0, best_pos);
+            pending.clear();
+            return emit;
+        }
+        const size_t keep = max_len > 1 ? (max_len - 1) : 0;
+        if (pending.size() <= keep) return {};
+        const size_t n_emit = pending.size() - keep;
+        std::string emit = pending.substr(0, n_emit);
+        pending.erase(0, n_emit);
+        return emit;
+    }
+
+    // Flush remaining buffered suffix on normal completion (returns empty if a stop already triggered).
+    std::string flush() {
+        if (hit) { pending.clear(); return {}; }
+        std::string out = std::move(pending);
+        pending.clear();
+        return out;
+    }
+};
+
 struct RunResult {
     int n_prompt = 0;
     int n_cached = 0;
@@ -65,6 +111,8 @@ struct Runtime {
     };
     std::vector<VisionCacheEntry> vision_cache;
     u64 vision_cache_clock = 0;
+    u64 vision_encoded_total = 0;
+    double vision_last_ms = 0.0;
     int eos_id = 2;
     RadixCache radix;
     std::atomic<bool>* stop_flag = nullptr;
@@ -95,7 +143,9 @@ struct Runtime {
     static std::string tier_summary(const Tiers::Stats& a, const Tiers::Stats& b, int n_gen);
 
     std::shared_ptr<vision::EncodedImage> encode_image_cached(const ContentPart& part, std::string& err,
-                                                              const std::function<bool()>& is_cancelled = {});
+                                                              Telemetry* tele = nullptr,
+                                                              const std::function<bool()>& is_cancelled = {},
+                                                              const std::function<void(int, int)>& on_layer = {});
 
     RunResult run_with_prefix(const std::vector<int>& ids, size_t common, const std::string& cache_mode,
                               const SamplerParams& sp, int max_new, bool save_ckpt,

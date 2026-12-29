@@ -143,11 +143,12 @@ std::string Telemetry::to_metrics_json() {
 
     s += "{";
     snprintf(buf, sizeof(buf),
-             "\"state\":\"%s\",\"model\":\"%s\",\"device\":\"%s\","
+             "\"state\":\"%s\",\"model\":\"%s\",\"device\":\"%s\",\"gpu_arch\":\"%s\","
              "\"port\":%d,\"ctx_max\":%d,\"uptime_s\":%.2f,"
              "\"active_req_id\":\"%s\",\"queued\":%d,",
              json_escape(state).c_str(), json_escape(model_name).c_str(),
-             json_escape(device_name).c_str(), port, ctx_max, uptime_s,
+             json_escape(device_name).c_str(), json_escape(gpu_arch).c_str(),
+             port, ctx_max, uptime_s,
              json_escape(active_req_id).c_str(), q);
     s += buf;
 
@@ -261,10 +262,10 @@ std::string Telemetry::to_metrics_json() {
     s += "]},";
 
     snprintf(buf, sizeof(buf),
-             "\"cache\":{\"live_tokens\":%d,\"max_ctx\":%d,\"last_mode\":\"%s\","
+             "\"cache\":{\"live_tokens\":%d,\"max_ctx\":%d,\"last_mode\":\"%s\",\"trie_nodes\":%zu,"
              "\"disk_entries\":%zu,\"disk_used_mb\":%.1f,\"disk_max_gb\":%.1f,\"disk_hits\":%llu,"
              "\"checkpoints\":[",
-             live_tokens, ctx_max, json_escape(last_cache_mode).c_str(),
+             live_tokens, ctx_max, json_escape(last_cache_mode).c_str(), trie_nodes,
              disk_entries, disk_used_mb, disk_max_gb, (unsigned long long)disk_hits);
     s += buf;
     for (size_t i = 0; i < checkpoints.size(); ++i) {
@@ -276,6 +277,14 @@ std::string Telemetry::to_metrics_json() {
         s += buf;
     }
     s += "]},";
+
+    snprintf(buf, sizeof(buf),
+             "\"vision\":{\"enabled\":%s,\"kernel\":\"%s\",\"threads\":%d,\"layers\":%d,"
+             "\"live_layer\":%d,\"cache_entries\":%zu,\"encoded_total\":%llu,\"last_ms\":%.1f},",
+             vision_enabled ? "true" : "false", json_escape(vision_kernel).c_str(),
+             vision_threads, vision_layers, live_vision_layer,
+             vision_cache_entries, (unsigned long long)vision_encoded_total, vision_last_ms);
+    s += buf;
 
     snprintf(buf, sizeof(buf),
              "\"guardrails\":{\"ram_limit_gib\":%.1f,\"ram_hard_gib\":%.1f,\"ram_soft_gib\":%.1f,"
@@ -299,11 +308,13 @@ std::string Telemetry::to_metrics_json() {
 
 std::string Telemetry::to_health_json() {
     std::lock_guard<std::mutex> lk(mu);
-    char buf[512];
+    char buf[640];
     snprintf(buf, sizeof(buf),
-             "{\"status\":\"ok\",\"state\":\"%s\",\"model\":\"%s\",\"vram_slots\":%d,\"ram_slots\":%d,"
+             "{\"status\":\"ok\",\"state\":\"%s\",\"model\":\"%s\",\"vision\":%s,"
+             "\"vram_slots\":%d,\"ram_slots\":%d,"
              "\"vram_hits\":%llu,\"ram_hits\":%llu,\"misses\":%llu}",
              json_escape(state).c_str(), json_escape(model_name).c_str(),
+             vision_enabled ? "true" : "false",
              vram_slots, ram_slots,
              (unsigned long long)vram_hits, (unsigned long long)ram_hits,
              (unsigned long long)misses);

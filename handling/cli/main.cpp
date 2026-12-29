@@ -16,6 +16,7 @@
 #include "common/version.h"
 #include "config/yaml_config.h"
 #include "kernels/gpu/graph.h"
+#include "vision/img_decode.h"
 
 using namespace nc;
 
@@ -126,9 +127,46 @@ static int cmd_run(const CliArgs& a, const NimbleConfig& cfg, const std::string&
 
     std::vector<ChatMessage> msgs;
     if (!sys.empty()) msgs.push_back({"system", sys});
+    std::vector<ContentPart> pending_images;
+    auto attach_image_file = [&](const std::string& raw_path) -> bool {
+        std::string p = expand_yaml_string(raw_path);
+        std::vector<char> raw;
+        if (!read_file(p, raw) || raw.empty()) {
+            fprintf(stderr, "error: cannot read image '%s'\n", p.c_str());
+            return false;
+        }
+        ContentPart cp;
+        cp.kind = ContentPart::IMAGE;
+        cp.image.assign(reinterpret_cast<const u8*>(raw.data()), reinterpret_cast<const u8*>(raw.data()) + raw.size());
+        std::string ierr;
+        if (!vision::image_container_ok(cp.image.data(), cp.image.size(), &ierr)) {
+            fprintf(stderr, "error: invalid image '%s': %s\n", p.c_str(), ierr.c_str());
+            return false;
+        }
+        cp.hash = vision::content_hash64(cp.image.data(), cp.image.size());
+        pending_images.push_back(std::move(cp));
+        fprintf(stderr, "[attached image: %s (%zu KB)]\n", p.c_str(), raw.size() / 1024);
+        return true;
+    };
+    if (a.has("image")) {
+        if (!attach_image_file(a.str("image"))) return 1;
+    }
 
     auto do_turn = [&](const std::string& user_text) {
-        msgs.push_back({"user", user_text});
+        ChatMessage um;
+        um.role = "user";
+        um.content = user_text;
+        if (!pending_images.empty()) {
+            for (auto& img : pending_images) um.parts.push_back(std::move(img));
+            pending_images.clear();
+            if (!user_text.empty()) {
+                ContentPart tp;
+                tp.kind = ContentPart::TEXT;
+                tp.text = user_text;
+                um.parts.push_back(std::move(tp));
+            }
+        }
+        msgs.push_back(std::move(um));
         OutputParser parser(rt.tok);
         bool in_think = false;
 
@@ -160,7 +198,8 @@ static int cmd_run(const CliArgs& a, const NimbleConfig& cfg, const std::string&
         fflush(stdout);
 
         auto parsed = parser.result();
-        rt.radix.record_turn(*rt.eng, msgs, effort, "", parsed.content, parsed.reasoning, parsed.tool_calls, r.hit_eos);
+        rt.radix.record_turn(*rt.eng, msgs, effort, "", parsed.content, parsed.reasoning, parsed.tool_calls,
+                             r.hit_eos, (size_t)r.n_prompt);
         ChatMessage am;
         am.role = "assistant";
         am.content = parsed.content;
@@ -175,10 +214,10 @@ static int cmd_run(const CliArgs& a, const NimbleConfig& cfg, const std::string&
                 Runtime::tier_summary(r.t1, r.t2, r.n_gen).c_str());
     };
 
-    if (!prompt.empty()) {
-        do_turn(prompt);
+    if (!prompt.empty() || !pending_images.empty()) {
+        do_turn(prompt.empty() ? "Describe this image in detail." : prompt);
     } else {
-        fprintf(stderr, "NimbleChonk interactive chat ready (/reset to clear, /exit to quit).\n");
+        fprintf(stderr, "NimbleChonk interactive chat ready (/image PATH to attach, /reset to clear, /exit to quit).\n");
         std::string line;
         while (!g_stop.load()) {
             fputs("\n> ", stdout);
@@ -187,9 +226,16 @@ static int cmd_run(const CliArgs& a, const NimbleConfig& cfg, const std::string&
             if (line == "/exit" || line == "/quit") break;
             if (line == "/reset") {
                 msgs.clear();
+                pending_images.clear();
                 if (!sys.empty()) msgs.push_back({"system", sys});
                 rt.clear_kv_and_ckpts();
                 fprintf(stderr, "[reset]\n");
+                continue;
+            }
+            if (line.rfind("/image ", 0) == 0) {
+                std::string p = line.substr(7);
+                while (!p.empty() && (p.front() == ' ' || p.front() == '\t')) p.erase(p.begin());
+                attach_image_file(p);
                 continue;
             }
             if (line.empty()) continue;
@@ -320,7 +366,7 @@ int main(int argc, char** argv) {
             "NimbleChonk (%s) — Native Linux MoE Engine (core/ + handling/)\n"
             "Usage:\n"
             "  nimblechonk serve        [--config FILE] [--ckpt DIR] [--host 127.0.0.1] [--port 4001]\n"
-            "  nimblechonk run          [--config FILE] [--ckpt DIR] [--prompt TEXT] [--effort low|high|max] [--show-thinking]\n"
+            "  nimblechonk run          [--config FILE] [--ckpt DIR] [--prompt TEXT] [--image PATH] [--effort low|high|max] [--show-thinking]\n"
             "  nimblechonk bench        [--config FILE] [--ckpt DIR] [--tokens N] [--repeat R]\n"
             "  nimblechonk sweep        [--config FILE] [--ckpt DIR] [--tokens N]\n"
             "  nimblechonk topics-build [--traces FILE] [--base FILE] [--out FILE] [--clusters 64]\n"

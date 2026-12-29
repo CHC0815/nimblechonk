@@ -42,9 +42,10 @@ struct Telemetry {
     std::mutex mu;
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
 
-    std::string state = "ready"; // "ready", "prefilling", "generating"
+    std::string state = "ready"; // "ready", "encoding_image", "prefilling", "generating"
     std::string model_name = "mistral-5-nano-heretic-mxfp4";
     std::string device_name;
+    std::string gpu_arch;
     std::string cpu_kernel;
     int cpu_threads = 0;
     int ctx_max = 262144;
@@ -119,11 +120,22 @@ struct Telemetry {
 
     // Radix cache snapshot
     int live_tokens = 0;
+    size_t trie_nodes = 0;
     std::vector<CkptInfo> checkpoints;
     size_t disk_entries = 0;
     double disk_used_mb = 0.0;
     double disk_max_gb = 8.0;
     u64 disk_hits = 0;
+
+    // CPU Vision telemetry
+    bool vision_enabled = false;
+    std::string vision_kernel;
+    int vision_threads = 0;
+    int vision_layers = 0;
+    int live_vision_layer = 0;
+    size_t vision_cache_entries = 0;
+    u64 vision_encoded_total = 0;
+    double vision_last_ms = 0.0;
 
     // Resource guardrails (hard + soft caps, physical core accounting)
     double ram_limit_gib = 24.0;

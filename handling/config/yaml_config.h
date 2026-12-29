@@ -115,7 +115,7 @@ struct NimbleConfig {
     struct {
         bool enabled = true;
         bool msg_continue = true;
-        int max_checkpoints = 8;          // ~30.2 MB host RAM per GDP mixer-state checkpoint
+        int max_checkpoints = 12;         // ~30.2 MB host RAM per GDP mixer-state checkpoint
         int min_checkpoint_tokens = 64;
         int checkpoint_stride = 128;
         bool disk_spillover = true;       // Spill/restore sessions on NVMe via O_DIRECT + CRC
@@ -130,6 +130,7 @@ struct NimbleConfig {
         int port = 4001;
         int default_max_tokens = 8192;
         std::string web_dir = "handling/web";
+        std::string api_key;                 // optional Bearer token (empty = open localhost)
     } server;
 };
 

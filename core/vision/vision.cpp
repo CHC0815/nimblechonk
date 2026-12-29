@@ -192,7 +192,8 @@ const char* VisionEncoder::kernel_name() const {
     return use_avx512_bf16_ ? "AVX-512 BF16" : "AVX2 FMA";
 }
 
-EncodedImage VisionEncoder::encode(const PreprocessedImage& img, const std::function<bool()>& cancel) {
+EncodedImage VisionEncoder::encode(const PreprocessedImage& img, const std::function<bool()>& cancel,
+                                   const std::function<void(int, int)>& on_layer) {
     Timer t_enc;
     const int gh = img.grid_h, gw = img.grid_w;
     const int mh = img.merged_h, mw = img.merged_w;
@@ -455,6 +456,7 @@ EncodedImage VisionEncoder::encode(const PreprocessedImage& img, const std::func
 
         read_bf16_matrix(ck_, pfx + "feed_forward.w2.weight", D, F, h_w);
         gemm_bf16(x_bf16.data(), h_w.data(), x.data(), N, D, F, true);
+        if (on_layer) on_layer(l + 1, cfg_.num_layers);
     }
 
     if (cancel && cancel()) return EncodedImage();
@@ -541,7 +543,8 @@ EncodedImage VisionEncoder::encode(const PreprocessedImage& img, const std::func
 }
 
 bool VisionEncoder::encode_bytes(const u8* data, size_t len, EncodedImage& out, std::string* err,
-                                 const std::function<bool()>& cancel) {
+                                 const std::function<bool()>& cancel,
+                                 const std::function<void(int, int)>& on_layer) {
     Timer t_dec;
     RgbImage rgb;
     if (!decode_image_bytes(data, len, rgb, err)) return false;
@@ -551,7 +554,7 @@ bool VisionEncoder::encode_bytes(const u8* data, size_t len, EncodedImage& out, 
     PreprocessedImage pre = preprocess_pixtral(rgb, cfg_);
     const double pre_ms = t_pre.ms();
 
-    out = encode(pre, cancel);
+    out = encode(pre, cancel, on_layer);
     out.decode_ms = dec_ms;
     out.preprocess_ms = pre_ms;
     return !out.embeds.empty();

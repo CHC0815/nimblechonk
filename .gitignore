@@ -1,10 +1,13 @@
 # Build outputs
-build/
+/build/
 build_*/
 *.o
 *.a
 *.so
 __pycache__/
+handling/web-svelte/node_modules/
+handling/web-svelte/.svelte-kit/
+handling/web-svelte/.codex-summary.md
 
 # Runtime state & logs
 data/

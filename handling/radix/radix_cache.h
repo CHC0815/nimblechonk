@@ -23,7 +23,7 @@ namespace nc {
 struct RadixOptions {
     bool enabled = true;
     bool msg_continue = true;
-    int max_checkpoints = 8;          // ~30.2 MB host RAM per stateful Radix Trie node
+    int max_checkpoints = 12;         // ~30.2 MB host RAM per stateful Radix Trie node
     int min_checkpoint_tokens = 64;
     int checkpoint_stride = 128;
     bool disk_spillover = true;       // Tier 3.5 NVMe session spillover via session_save/session_load
@@ -39,6 +39,7 @@ struct SavedConv {
     std::string content;
     std::string reasoning;
     std::vector<ToolCall> calls;
+    size_t pre_gen_pos = 0;           // kv_ids.size() right before generation of this turn (exact rewind anchor)
     bool eos = false;
 };
 
@@ -111,7 +112,8 @@ public:
     void record_turn(const Engine& eng, const std::vector<ChatMessage>& msgs,
                      const std::string& effort, const std::string& tools_json,
                      const std::string& content, const std::string& reasoning,
-                     const std::vector<ToolCall>& calls, bool hit_eos);
+                     const std::vector<ToolCall>& calls, bool hit_eos,
+                     size_t pre_gen_pos = 0);
 
     std::vector<RadixCkptInfo> snapshot() const;
 
@@ -120,9 +122,12 @@ public:
     size_t disk_entry_count() const { return disk_entries_.size(); }
     double disk_used_mb() const { return (double)disk_used_bytes_ / (1024.0 * 1024.0); }
     u64 disk_hits() const { return disk_hits_; }
+    const std::string& last_miss_reason() const { return last_miss_reason_; }
 
 private:
     std::unique_ptr<RadixNode> root_;
+    std::vector<SavedConv> recent_convs_; // rolling history of recent turns on active branch for 1-turn radix-turn-rewind
+    std::string last_miss_reason_;
     std::string disk_dir_;
     const Checkpoint* ck_ = nullptr;
     u64 ck_identity_ = 0;
@@ -135,6 +140,7 @@ private:
     // Trie internal helpers
     RadixNode* trie_insert_path(const std::vector<int>& ids);
     RadixNode* trie_find_deepest_state(const std::vector<int>& ids, size_t max_depth) const;
+    RadixNode* trie_find_exact_state(const std::vector<int>& ids, size_t exact_depth) const;
     void trie_collect_stateful(const RadixNode* n, std::vector<const RadixNode*>& out) const;
     void trie_collect_stateful_mut(RadixNode* n, std::vector<RadixNode*>& out);
     void trie_prune_empty(RadixNode* n);
@@ -146,6 +152,10 @@ private:
     void load_disk_index();
     void save_disk_index() const;
     void enforce_disk_budget();
+    bool restore_disk_entry(Engine& eng, DFlash2Gen* dflash, u64 target_hash,
+                            bool restore_conv_tail, const Tekken* tok, int eos_id,
+                            const std::vector<ChatMessage>* msgs,
+                            std::vector<int>* ids_out, size_t* common_out);
 };
 
 } // namespace nc

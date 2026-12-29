@@ -26,6 +26,7 @@
 #include <thread>
 
 #include "common/program_dir.h"
+#include "common/version.h"
 #include "kernels/gpu/arch_dispatch.h"
 #include "kernels/gpu/cuda.h"
 #include "kernels/gpu/expert.h"
@@ -126,34 +127,38 @@ struct HttpReq {
     std::map<std::string, std::string> headers;
 };
 
-bool read_http_req(int fd, HttpReq& req) {
+enum class ReqReadStatus { OK, EOF_OR_IO, TOO_LARGE, BAD_REQUEST };
+
+ReqReadStatus read_http_req(int fd, HttpReq& req) {
     std::string buf;
     buf.reserve(4096);
     char tmp[4096];
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
         ssize_t r = recv(fd, tmp, sizeof(tmp), 0);
-        if (r <= 0) return false;
+        if (r <= 0) return ReqReadStatus::EOF_OR_IO;
         buf.append(tmp, (size_t)r);
         hdr_end = buf.find("\r\n\r\n");
-        if (buf.size() > (16u << 20)) return false;
+        if (buf.size() > (1u << 20)) return ReqReadStatus::TOO_LARGE;
     }
     std::string hdrs = buf.substr(0, hdr_end);
     size_t body_start = hdr_end + 4;
 
     std::istringstream iss(hdrs);
     std::string line;
-    if (!std::getline(iss, line)) return false;
+    if (!std::getline(iss, line)) return ReqReadStatus::BAD_REQUEST;
     if (!line.empty() && line.back() == '\r') line.pop_back();
     {
         std::istringstream rl(line);
         rl >> req.method >> req.path;
     }
+    if (req.method.empty() || req.path.empty()) return ReqReadStatus::BAD_REQUEST;
     size_t qm = req.path.find('?');
     if (qm != std::string::npos) req.path.resize(qm);
 
     size_t content_len = 0;
     bool is_chunked = false;
+    bool expect_100 = false;
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         size_t col = line.find(':');
@@ -170,12 +175,23 @@ bool read_http_req(int fd, HttpReq& req) {
             for (char& ch : lv) ch = (char)tolower((unsigned char)ch);
             if (lv.find("chunked") != std::string::npos) is_chunked = true;
         }
+        if (k == "expect") {
+            std::string lv = v;
+            for (char& ch : lv) ch = (char)tolower((unsigned char)ch);
+            if (lv.find("100-continue") != std::string::npos) expect_100 = true;
+        }
+    }
+
+    constexpr size_t kMaxBody = 64u << 20;
+    if (!is_chunked && content_len > kMaxBody) return ReqReadStatus::TOO_LARGE;
+    if (expect_100 && buf.size() == body_start) {
+        static const char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        if (!send_all(fd, k100, sizeof(k100) - 1)) return ReqReadStatus::EOF_OR_IO;
     }
 
     if (is_chunked) {
         std::string raw = buf.substr(body_start);
         size_t pos = 0;
-        constexpr size_t kMaxBody = 64u << 20;
         auto ensure_more = [&]() -> bool {
             if (raw.size() > kMaxBody + pos) return false;
             ssize_t r = recv(fd, tmp, sizeof(tmp), 0);
@@ -186,7 +202,7 @@ bool read_http_req(int fd, HttpReq& req) {
         for (;;) {
             size_t crlf = raw.find("\r\n", pos);
             while (crlf == std::string::npos) {
-                if (!ensure_more()) return false;
+                if (!ensure_more()) return ReqReadStatus::BAD_REQUEST;
                 crlf = raw.find("\r\n", pos);
             }
             std::string sz_line = raw.substr(pos, crlf - pos);
@@ -194,13 +210,13 @@ bool read_http_req(int fd, HttpReq& req) {
             if (semi != std::string::npos) sz_line.resize(semi);
             char* endp = nullptr;
             unsigned long long chunk_sz = std::strtoull(sz_line.c_str(), &endp, 16);
-            if (endp == sz_line.c_str()) return false;
+            if (endp == sz_line.c_str()) return ReqReadStatus::BAD_REQUEST;
             pos = crlf + 2;
             if (chunk_sz == 0) break;
-            if (req.body.size() + chunk_sz > kMaxBody) return false;
+            if (req.body.size() + chunk_sz > kMaxBody) return ReqReadStatus::TOO_LARGE;
             size_t need = pos + (size_t)chunk_sz + 2;
             while (raw.size() < need) {
-                if (!ensure_more()) return false;
+                if (!ensure_more()) return ReqReadStatus::EOF_OR_IO;
             }
             req.body.append(raw, pos, (size_t)chunk_sz);
             pos += (size_t)chunk_sz;
@@ -210,19 +226,67 @@ bool read_http_req(int fd, HttpReq& req) {
                 pos = 0;
             }
         }
-        return true;
+        return ReqReadStatus::OK;
     }
 
-    constexpr size_t kMaxContentLen = 64u << 20;
-    if (content_len > kMaxContentLen) return false;
     req.body = buf.substr(body_start);
     while (req.body.size() < content_len) {
         ssize_t r = recv(fd, tmp, sizeof(tmp), 0);
-        if (r <= 0) break;
+        if (r <= 0) return ReqReadStatus::EOF_OR_IO;
         req.body.append(tmp, (size_t)r);
     }
     if (content_len > 0 && req.body.size() > content_len) req.body.resize(content_len);
+    return ReqReadStatus::OK;
+}
+
+const char* mime_for_path(const std::string& p) {
+    size_t dot = p.find_last_of('.');
+    if (dot == std::string::npos) return "application/octet-stream";
+    std::string ext = p.substr(dot);
+    for (char& c : ext) c = (char)tolower((unsigned char)c);
+    if (ext == ".html") return "text/html; charset=utf-8";
+    if (ext == ".js" || ext == ".mjs") return "application/javascript; charset=utf-8";
+    if (ext == ".css") return "text/css; charset=utf-8";
+    if (ext == ".json" || ext == ".map") return "application/json; charset=utf-8";
+    if (ext == ".svg") return "image/svg+xml";
+    if (ext == ".woff2") return "font/woff2";
+    if (ext == ".woff") return "font/woff";
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".ico") return "image/x-icon";
+    if (ext == ".txt") return "text/plain; charset=utf-8";
+    return "application/octet-stream";
+}
+
+bool is_safe_rel_path(const std::string& p) {
+    if (p.empty() || p[0] != '/') return false;
+    if (p.find("..") != std::string::npos) return false;
+    if (p.find('\\') != std::string::npos) return false;
+    for (unsigned char c : p) if (c < 0x20 || c == 0x7f) return false;
     return true;
+}
+
+bool check_api_auth(const HttpReq& req, const std::string& api_key) {
+    if (api_key.empty()) return true;
+    auto it = req.headers.find("authorization");
+    if (it != req.headers.end()) {
+        std::string v = it->second;
+        if (v.size() > 7 && strncasecmp(v.c_str(), "Bearer ", 7) == 0) {
+            if (v.substr(7) == api_key) return true;
+        }
+        if (v == api_key) return true;
+    }
+    auto it2 = req.headers.find("x-api-key");
+    if (it2 != req.headers.end() && it2->second == api_key) return true;
+    return false;
+}
+
+std::string normalize_effort(const std::string& raw, const std::string& fallback) {
+    if (raw == "low" || raw == "high" || raw == "max") return raw;
+    if (raw == "none" || raw == "minimal") return "low";
+    if (raw == "medium") return "high";
+    return fallback;
 }
 
 bool parse_messages_json(const Json& jmsgs, std::vector<ChatMessage>& out, std::string& err) {
@@ -803,6 +867,7 @@ void Runtime::update_telemetry(Telemetry& tele) {
 
     std::lock_guard<std::mutex> lk(tele.mu);
     tele.device_name = gpu::device_name() ? gpu::device_name() : "CUDA GPU";
+    tele.gpu_arch = gpu::kernel_profile_desc();
     tele.cpu_kernel = cpu ? cpu->kernel_name() : "";
     tele.cpu_threads = cpu ? cpu->threads() : 0;
     tele.ctx_max = eo.max_ctx;
@@ -838,12 +903,21 @@ void Runtime::update_telemetry(Telemetry& tele) {
     tele.vram_total_gb = vtot;
 
     tele.live_tokens = (int)radix.kv_ids.size();
+    tele.trie_nodes = radix.trie_node_count();
     tele.last_cache_mode = radix.last_mode;
     tele.checkpoints = std::move(cks);
     tele.disk_entries = radix.disk_entry_count();
     tele.disk_used_mb = radix.disk_used_mb();
     tele.disk_max_gb = radix.opts.disk_cache_max_gb;
     tele.disk_hits = radix.disk_hits();
+
+    tele.vision_enabled = (vision != nullptr);
+    tele.vision_kernel = vision ? vision->kernel_name() : "";
+    tele.vision_threads = vision ? vision->threads() : 0;
+    tele.vision_layers = vision ? vision->config().num_layers : 0;
+    tele.vision_cache_entries = vision_cache.size();
+    tele.vision_encoded_total = vision_encoded_total;
+    tele.vision_last_ms = vision_last_ms;
 
     tele.ram_limit_gib = ram_limit_gib;
     tele.ram_hard_gib = ram_reserve_hard_gib;
@@ -872,7 +946,9 @@ std::string Runtime::tier_summary(const Tiers::Stats& a, const Tiers::Stats& b, 
 }
 
 std::shared_ptr<vision::EncodedImage> Runtime::encode_image_cached(const ContentPart& part, std::string& err,
-                                                                   const std::function<bool()>& is_cancelled) {
+                                                                   Telemetry* tele,
+                                                                   const std::function<bool()>& is_cancelled,
+                                                                   const std::function<void(int, int)>& on_layer) {
     if (!vision) {
         err = "vision encoder not loaded (add vision.safetensors via tools/ncx_fetch_vision.py)";
         return nullptr;
@@ -883,9 +959,31 @@ std::shared_ptr<vision::EncodedImage> Runtime::encode_image_cached(const Content
             return e.img;
         }
     }
+    if (tele) {
+        std::lock_guard<std::mutex> lk(tele->mu);
+        tele->state = "encoding_image";
+        tele->live_vision_layer = 0;
+        tele->vision_layers = vision->config().num_layers;
+    }
     auto enc = std::make_shared<vision::EncodedImage>();
-    if (!vision->encode_bytes(part.image.data(), part.image.size(), *enc, &err, is_cancelled)) {
+    auto layer_cb = [&](int done, int total) {
+        if (tele) {
+            std::lock_guard<std::mutex> lk(tele->mu);
+            tele->live_vision_layer = done;
+            tele->vision_layers = total;
+        }
+        if (on_layer) on_layer(done, total);
+    };
+    if (!vision->encode_bytes(part.image.data(), part.image.size(), *enc, &err, is_cancelled, layer_cb)) {
         return nullptr;
+    }
+    vision_encoded_total++;
+    vision_last_ms = enc->encode_ms;
+    if (tele) {
+        std::lock_guard<std::mutex> lk(tele->mu);
+        tele->vision_encoded_total = vision_encoded_total;
+        tele->vision_last_ms = vision_last_ms;
+        tele->vision_cache_entries = vision_cache.size() + 1;
     }
     if (eo.verbose) {
         server_log("vision [CPU %s]: encoded %dx%d -> %d img tokens (decode %.1f ms, prep %.1f ms, ViT %.0f ms, 0 MiB VRAM)",
@@ -1287,7 +1385,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
                 if (m.role == "user") {
                     for (const ContentPart& p : m.parts) {
                         if (p.kind == ContentPart::IMAGE) {
-                            auto e = encode_image_cached(p, enc_err, is_cancelled);
+                            auto e = encode_image_cached(p, enc_err, tele, is_cancelled, on_prefill_progress);
                             if (!e) {
                                 server_log("vision error: %s", enc_err.c_str());
                                 RunResult r; r.finish_reason = "stop"; return r;
@@ -1318,7 +1416,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         for (const ChatMessage& m : msgs) {
             for (const ContentPart& p : m.parts) {
                 if (p.kind == ContentPart::IMAGE) {
-                    auto e = encode_image_cached(p, enc_err, is_cancelled);
+                    auto e = encode_image_cached(p, enc_err, tele, is_cancelled, on_prefill_progress);
                     if (!e) {
                         server_log("vision error: %s", enc_err.c_str());
                         RunResult r; r.finish_reason = "stop"; return r;
@@ -1381,6 +1479,11 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     const std::string& def_effort = cfg.model.effort;
     const int def_max_tokens = cfg.server.default_max_tokens;
     const std::string web_dir = resolve_path(root_dir, cfg.server.web_dir);
+    const std::string svelte_dir = resolve_path(root_dir, "handling/web-svelte/build");
+    const std::string api_key = cfg.server.api_key;
+    const std::string sys_fp = "nc-" + build_version();
+    std::atomic<int> sse_clients{0};
+    constexpr int kMaxSseClients = 8;
 
     {
         std::lock_guard<std::mutex> lk(tele.mu);
@@ -1439,43 +1542,26 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         struct timeval stv{15, 0};
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
         HttpReq req;
-        if (!read_http_req(cfd, req)) { close(cfd); return; }
+        ReqReadStatus rstat = read_http_req(cfd, req);
+        if (rstat != ReqReadStatus::OK) {
+            if (rstat == ReqReadStatus::TOO_LARGE) {
+                send_http_json(cfd, 413, "Payload Too Large",
+                               "{\"error\":{\"message\":\"request body exceeds 64 MiB limit\",\"type\":\"invalid_request_error\"}}");
+            } else if (rstat == ReqReadStatus::BAD_REQUEST) {
+                send_http_json(cfd, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"malformed HTTP request\",\"type\":\"invalid_request_error\"}}");
+            }
+            close(cfd);
+            return;
+        }
 
         if (req.method == "OPTIONS") {
             send_http_json(cfd, 200, "OK", "{}");
             close(cfd);
             return;
         }
-        if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
-            std::string html;
-            if (read_file_bytes(web_dir + "/nemochonk.html", html) && !html.empty()) {
-                send_http_body(cfd, 200, "OK", "text/html; charset=utf-8", html,
-                               "Cache-Control: no-cache\r\n");
-            } else {
-                send_http_json(cfd, 200, "OK", tele.to_health_json());
-            }
-            close(cfd);
-            return;
-        }
-        if (req.method == "GET" && req.path == "/fonts/geist-latin-wght.woff2") {
-            std::string data;
-            if (read_file_bytes(web_dir + "/fonts/geist-latin-wght.woff2", data)) {
-                send_http_body(cfd, 200, "OK", "font/woff2", data,
-                               "Cache-Control: public, max-age=86400\r\n");
-            } else {
-                send_http_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"font not found\"}}");
-            }
-            close(cfd);
-            return;
-        }
-        if (req.method == "GET" && req.path == "/fonts/geist-mono-latin-wght.woff2") {
-            std::string data;
-            if (read_file_bytes(web_dir + "/fonts/geist-mono-latin-wght.woff2", data)) {
-                send_http_body(cfd, 200, "OK", "font/woff2", data,
-                               "Cache-Control: public, max-age=86400\r\n");
-            } else {
-                send_http_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"font not found\"}}");
-            }
+        if (req.method == "GET" && (req.path == "/health" || req.path == "/api/status")) {
+            send_http_json(cfd, 200, "OK", tele.to_health_json());
             close(cfd);
             return;
         }
@@ -1485,17 +1571,206 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             close(cfd);
             return;
         }
-        if (req.method == "GET" && (req.path == "/health" || req.path == "/api/status")) {
-            send_http_json(cfd, 200, "OK", tele.to_health_json());
+        if (req.method == "GET" && req.path == "/api/events") {
+            if (sse_clients.fetch_add(1) >= kMaxSseClients) {
+                sse_clients.fetch_sub(1);
+                send_http_json(cfd, 503, "Service Unavailable",
+                               "{\"error\":{\"message\":\"too many concurrent telemetry event streams\"}}");
+                close(cfd);
+                return;
+            }
+            // Hand off socket to a lightweight unpinned detached streamer thread so the HTTP worker pool stays free
+            std::thread([cfd, &tele, &stop_flag, &sse_clients]() {
+                nc_platform_unpin_thread();
+                struct SseGuard {
+                    int fd;
+                    std::atomic<int>& cnt;
+                    ~SseGuard() { close(fd); cnt.fetch_sub(1); }
+                } guard{cfd, sse_clients};
+                const std::string hdr = "HTTP/1.1 200 OK\r\n"
+                                        "Content-Type: text/event-stream; charset=utf-8\r\n"
+                                        "Cache-Control: no-cache\r\n"
+                                        "Access-Control-Allow-Origin: *\r\n"
+                                        "X-Accel-Buffering: no\r\n"
+                                        "Connection: close\r\n\r\n";
+                if (!send_str(cfd, hdr)) return;
+                while (!stop_flag.load() && !is_client_disconnected(cfd)) {
+                    std::string payload = "event: metrics\ndata: " + tele.to_metrics_json() + "\n\n";
+                    if (!send_str(cfd, payload)) break;
+                    bool active = false;
+                    {
+                        std::lock_guard<std::mutex> lk(tele.mu);
+                        active = (tele.state != "ready");
+                    }
+                    const int sleep_ms = active ? 250 : 1000;
+                    for (int slept = 0; slept < sleep_ms && !stop_flag.load(); slept += 100) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        if (is_client_disconnected(cfd)) return;
+                    }
+                }
+            }).detach();
+            return;
+        }
+
+        // Optional API key protection on /v1/* and mutating /api/cache/* endpoints
+        if (!api_key.empty() &&
+            (req.path.rfind("/v1/", 0) == 0 || req.path == "/chat/completions" ||
+             req.path == "/completions" || req.path == "/models" ||
+             req.path.rfind("/api/cache/", 0) == 0)) {
+            if (!check_api_auth(req, api_key)) {
+                send_http_json(cfd, 401, "Unauthorized",
+                               "{\"error\":{\"message\":\"invalid or missing API key\",\"type\":\"authentication_error\"}}");
+                close(cfd);
+                return;
+            }
+        }
+
+        if (req.method == "POST" && req.path == "/api/cache/clear") {
+            std::string body;
+            run_on_engine([&]() {
+                rt.clear_kv_and_ckpts();
+                rt.update_telemetry(tele);
+                server_log("cache: live KV & RAM Radix checkpoints cleared via API");
+                body = "{\"ok\":true,\"live_tokens\":0,\"checkpoints\":0}";
+            });
+            send_http_json(cfd, 200, "OK", body.empty() ? "{\"ok\":false}" : body);
+            close(cfd);
+            return;
+        }
+        if (req.method == "POST" && req.path == "/api/cache/spill") {
+            std::string body;
+            run_on_engine([&]() {
+                std::string note;
+                bool ok = rt.radix.spill_live_to_disk(*rt.eng, &note);
+                rt.update_telemetry(tele);
+                if (!note.empty()) server_log("cache: %s", note.c_str());
+                body = std::string("{\"ok\":") + (ok ? "true" : "false") +
+                       ",\"note\":\"" + json_escape(note.empty() ? (ok ? "spilled" : "nothing eligible to spill") : note) +
+                       "\",\"disk_entries\":" + std::to_string(rt.radix.disk_entry_count()) +
+                       ",\"disk_used_mb\":" + std::to_string((int)std::lround(rt.radix.disk_used_mb())) + "}";
+            });
+            send_http_json(cfd, 200, "OK", body.empty() ? "{\"ok\":false}" : body);
+            close(cfd);
+            return;
+        }
+        if (req.method == "POST" && (req.path == "/v1/tokenize" || req.path == "/tokenize")) {
+            std::string parse_err;
+            std::vector<int> ids;
+            bool return_tokens = false;
+            try {
+                SoftErrors se;
+                Json j = Json::parse(req.body.data(), req.body.size());
+                if (!j.is_object()) {
+                    parse_err = "body must be a JSON object";
+                } else {
+                    return_tokens = j.bool_or("return_tokens", false);
+                    if (const Json* jt = j.find("text"); jt && jt->is_string()) {
+                        if (j.bool_or("add_bos", false)) ids.push_back(rt.tok.bos >= 0 ? rt.tok.bos : 1);
+                        rt.tok.encode(jt->as_string(), ids);
+                    } else if (const Json* jm = j.find("messages")) {
+                        std::vector<ChatMessage> msgs;
+                        if (!parse_messages_json(*jm, msgs, parse_err)) {
+                            // parse_err set
+                        } else {
+                            std::string effort = normalize_effort(j.string_or("reasoning_effort", def_effort), def_effort);
+                            std::string tools_json;
+                            if (const Json* jtools = j.find("tools"); jtools && jtools->is_array() && jtools->size() > 0) {
+                                std::string te = tools_error(*jtools);
+                                if (!te.empty()) parse_err = te;
+                                else tools_json = tools_json_canonical(*jtools);
+                            }
+                            if (parse_err.empty()) {
+                                std::string ce = chat_error(msgs, effort);
+                                if (!ce.empty()) parse_err = ce;
+                                else ids = build_prompt(rt.tok, msgs, effort, tools_json);
+                            }
+                        }
+                    } else {
+                        parse_err = "provide either 'text' or 'messages'";
+                    }
+                }
+            } catch (const std::exception& ex) {
+                parse_err = ex.what()[0] ? ex.what() : "invalid JSON";
+            } catch (...) {
+                parse_err = "invalid JSON";
+            }
+            if (!parse_err.empty()) {
+                send_http_json(cfd, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"" + json_escape(parse_err) + "\",\"type\":\"invalid_request_error\"}}");
+                close(cfd);
+                return;
+            }
+            std::ostringstream oss;
+            oss << "{\"model\":\"" << json_escape(model_name) << "\",\"token_count\":" << ids.size()
+                << ",\"max_context_length\":" << rt.eo.max_ctx;
+            if (return_tokens) {
+                oss << ",\"tokens\":[";
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    if (i) oss << ',';
+                    oss << ids[i];
+                }
+                oss << ']';
+            }
+            oss << '}';
+            send_http_json(cfd, 200, "OK", oss.str());
             close(cfd);
             return;
         }
         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
             std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_name) +
-                               "\",\"object\":\"model\",\"owned_by\":\"nimblechonk\"}]}";
+                               "\",\"object\":\"model\",\"owned_by\":\"nimblechonk\",\"max_context_length\":" +
+                               std::to_string(rt.eo.max_ctx) + ",\"vision\":" +
+                               (rt.vision ? "true" : "false") + "}]}";
             send_http_json(cfd, 200, "OK", body);
             close(cfd);
             return;
+        }
+        if (req.method == "GET" && req.path.rfind("/v1/models/", 0) == 0) {
+            std::string req_id = req.path.substr(11);
+            if (req_id == model_name) {
+                std::string body = "{\"id\":\"" + json_escape(model_name) +
+                                   "\",\"object\":\"model\",\"owned_by\":\"nimblechonk\",\"max_context_length\":" +
+                                   std::to_string(rt.eo.max_ctx) + ",\"vision\":" +
+                                   (rt.vision ? "true" : "false") + "}";
+                send_http_json(cfd, 200, "OK", body);
+            } else {
+                send_http_json(cfd, 404, "Not Found",
+                               "{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}");
+            }
+            close(cfd);
+            return;
+        }
+        // Static UI serving: prefer SvelteKit static build (handling/web-svelte/build), fall back to web_dir
+        if (req.method == "GET" && req.path.rfind("/v1/", 0) != 0 && req.path.rfind("/api/", 0) != 0 &&
+            is_safe_rel_path(req.path)) {
+            const bool has_svelte = file_exists(svelte_dir + "/index.html");
+            const std::string& ui_root = has_svelte ? svelte_dir : web_dir;
+            std::string rel = (req.path == "/") ? "/index.html" : req.path;
+            std::string full = ui_root + rel;
+            std::string data;
+            if (read_file_bytes(full, data)) {
+                const bool immutable = (rel.rfind("/_app/immutable/", 0) == 0 || rel.rfind("/fonts/", 0) == 0);
+                send_http_body(cfd, 200, "OK", mime_for_path(full), data,
+                               immutable ? "Cache-Control: public, max-age=31536000, immutable\r\n"
+                                         : "Cache-Control: no-cache\r\n");
+                close(cfd);
+                return;
+            }
+            // SPA fallback (or legacy nemochonk.html fallback if SvelteKit build is absent)
+            if (has_svelte && rel.find('.') == std::string::npos &&
+                read_file_bytes(svelte_dir + "/index.html", data) && !data.empty()) {
+                send_http_body(cfd, 200, "OK", "text/html; charset=utf-8", data,
+                               "Cache-Control: no-cache\r\n");
+                close(cfd);
+                return;
+            }
+            if (!has_svelte && (req.path == "/" || req.path == "/index.html") &&
+                read_file_bytes(web_dir + "/nemochonk.html", data) && !data.empty()) {
+                send_http_body(cfd, 200, "OK", "text/html; charset=utf-8", data,
+                               "Cache-Control: no-cache\r\n");
+                close(cfd);
+                return;
+            }
         }
         if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
             std::vector<ChatMessage> msgs;
@@ -1550,8 +1825,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                             parse_err = "image input received, but this checkpoint has no vision_encoder weights (run tools/ncx_fetch_vision.py to add vision.safetensors)";
                         }
 
-                        effort = j.string_or("reasoning_effort", def_effort);
-                        if (effort != "low" && effort != "high" && effort != "max") effort = def_effort;
+                        effort = normalize_effort(j.string_or("reasoning_effort", def_effort), def_effort);
 
                         if (const Json* jt = j.find("tools"); jt && jt->is_array() && jt->size() > 0) {
                             std::string te = tools_error(*jt);
@@ -1709,45 +1983,81 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 };
 
                 std::string acc_content;
+                StopFilter stop_filter(stops);
                 int non_stream_tok = 0;
                 auto res = rt.run_chat_completion(msgs, effort, tools_json, sp, max_new, &tele, [&](int tid) -> bool {
                     std::vector<OutputParser::Delta> deltas;
                     bool cont = parser.feed(tid, &deltas);
-                    for (const auto& d : deltas) {
-                        if (d.channel == OutputParser::CONTENT) acc_content += d.text;
-                    }
-                    send_deltas(deltas);
-                    if (!stream && ((++non_stream_tok & 3) == 0) && is_client_disconnected(cfd)) client_ok = false;
-                    if (!client_ok) return false;
-                    for (const auto& st : stops) {
-                        if (acc_content.size() >= st.size() &&
-                            acc_content.compare(acc_content.size() - st.size(), st.size(), st) == 0) {
-                            return false;
+                    std::vector<OutputParser::Delta> safe_deltas;
+                    safe_deltas.reserve(deltas.size());
+                    for (auto& d : deltas) {
+                        if (d.channel == OutputParser::CONTENT && !stops.empty()) {
+                            std::string safe = stop_filter.push(d.text);
+                            if (!safe.empty()) {
+                                acc_content += safe;
+                                d.text = std::move(safe);
+                                safe_deltas.push_back(std::move(d));
+                            }
+                            if (stop_filter.hit) break;
+                        } else {
+                            if (d.channel == OutputParser::CONTENT) acc_content += d.text;
+                            safe_deltas.push_back(std::move(d));
                         }
                     }
+                    send_deltas(safe_deltas);
+                    if (!stream && ((++non_stream_tok & 3) == 0) && is_client_disconnected(cfd)) client_ok = false;
+                    if (!client_ok || stop_filter.hit) return false;
                     return cont;
                 }, prefill_progress, prefill_cancelled);
 
                 std::vector<OutputParser::Delta> tail;
                 parser.finish(&tail);
-                send_deltas(tail);
+                std::vector<OutputParser::Delta> safe_tail;
+                for (auto& d : tail) {
+                    if (d.channel == OutputParser::CONTENT && !stops.empty()) {
+                        std::string safe = stop_filter.push(d.text);
+                        if (!safe.empty()) {
+                            acc_content += safe;
+                            d.text = std::move(safe);
+                            safe_tail.push_back(std::move(d));
+                        }
+                    } else {
+                        if (d.channel == OutputParser::CONTENT) acc_content += d.text;
+                        safe_tail.push_back(std::move(d));
+                    }
+                }
+                if (!stops.empty()) {
+                    std::string rem = stop_filter.flush();
+                    if (!rem.empty()) {
+                        acc_content += rem;
+                        OutputParser::Delta fd;
+                        fd.channel = OutputParser::CONTENT;
+                        fd.text = std::move(rem);
+                        safe_tail.push_back(std::move(fd));
+                    }
+                }
+                send_deltas(safe_tail);
                 auto parsed = parser.result();
-                std::string fr = !parsed.tool_calls.empty() ? "tool_calls" : res.finish_reason;
+                if (!stops.empty()) parsed.content = acc_content;
+                std::string fr = !parsed.tool_calls.empty() ? "tool_calls" : (stop_filter.hit ? "stop" : res.finish_reason);
                 res.finish_reason = fr;
 
                 if (client_ok) {
                     rt.radix.record_turn(*rt.eng, msgs, effort, tools_json,
-                                         parsed.content, parsed.reasoning, parsed.tool_calls, res.hit_eos);
+                                         parsed.content, parsed.reasoning, parsed.tool_calls,
+                                         res.hit_eos, (size_t)res.n_prompt);
                 }
 
                 if (stream) {
                     if (client_ok) {
                         std::string end_ev = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                                              std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
+                                             "\",\"system_fingerprint\":\"" + json_escape(sys_fp) +
                                              "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]}\n\n";
                         if (include_usage) {
                             end_ev += "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                                       std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
+                                      "\",\"system_fingerprint\":\"" + json_escape(sys_fp) +
                                       "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(res.n_prompt) +
                                       ",\"completion_tokens\":" + std::to_string(res.n_gen) +
                                       ",\"total_tokens\":" + std::to_string(res.n_prompt + res.n_gen) +
@@ -1774,6 +2084,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     msg_json += "}";
                     std::string resp = "{\"id\":\"" + cid + "\",\"object\":\"chat.completion\",\"created\":" +
                                        std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
+                                       "\",\"system_fingerprint\":\"" + json_escape(sys_fp) +
                                        "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
                                        ",\"finish_reason\":\"" + fr + "\"}],"
                                        "\"usage\":{\"prompt_tokens\":" + std::to_string(res.n_prompt) +
@@ -1863,6 +2174,14 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     std::lock_guard<std::mutex> lk(tele.mu);
                     tele.active_req_id = cid;
                 }
+                struct ActiveReqGuard {
+                    Telemetry& t;
+                    ~ActiveReqGuard() {
+                        std::lock_guard<std::mutex> lk(t.mu);
+                        t.active_req_id.clear();
+                        if (t.state != "ready") t.state = "ready";
+                    }
+                } active_guard{tele};
                 bool client_ok = true;
                 if (stream) {
                     std::string hdr = "HTTP/1.1 200 OK\r\n"
@@ -1875,6 +2194,19 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
 
                 std::string raw_pending;
                 std::string acc_text;
+                StopFilter stop_filter(stops);
+                auto emit_piece = [&](const std::string& safe) {
+                    if (safe.empty()) return;
+                    acc_text += safe;
+                    if (stream && client_ok) {
+                        std::string ev = "data: {\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
+                                         std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
+                                         "\",\"system_fingerprint\":\"" + json_escape(sys_fp) +
+                                         "\",\"choices\":[{\"text\":\"" + json_escape(safe) +
+                                         "\",\"index\":0,\"finish_reason\":null}]}\n\n";
+                        if (!send_str(cfd, ev)) client_ok = false;
+                    }
+                };
                 auto emit_valid_utf8 = [&](bool flush_all) {
                     std::string piece;
                     size_t i = 0;
@@ -1892,14 +2224,11 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                         }
                     }
                     raw_pending.erase(0, i);
-                    if (piece.empty()) return;
-                    acc_text += piece;
-                    if (stream && client_ok) {
-                        std::string ev = "data: {\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
-                                         std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
-                                         "\",\"choices\":[{\"text\":\"" + json_escape(piece) +
-                                         "\",\"index\":0,\"finish_reason\":null}]}\n\n";
-                        if (!send_str(cfd, ev)) client_ok = false;
+                    if (!piece.empty()) {
+                        emit_piece(stops.empty() ? piece : stop_filter.push(piece));
+                    }
+                    if (flush_all && !stops.empty()) {
+                        emit_piece(stop_filter.flush());
                     }
                 };
 
@@ -1932,26 +2261,23 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     if (tid == rt.eos_id || rt.tok.is_special(tid)) return tid != rt.eos_id;
                     raw_pending += rt.tok.token_bytes(tid);
                     emit_valid_utf8(false);
-                    if (!client_ok) return false;
-                    for (const auto& st : stops) {
-                        if (acc_text.size() >= st.size() &&
-                            acc_text.compare(acc_text.size() - st.size(), st.size(), st) == 0) {
-                            return false;
-                        }
-                    }
+                    if (!client_ok || stop_filter.hit) return false;
                     return true;
                 }, &tele, prefill_progress, prefill_cancelled);
                 emit_valid_utf8(true);
+                if (stop_filter.hit) res.finish_reason = "stop";
 
                 if (stream) {
                     if (client_ok) {
                         std::string end_ev = "data: {\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
                                              std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
+                                             "\",\"system_fingerprint\":\"" + json_escape(sys_fp) +
                                              "\",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"" +
                                              res.finish_reason + "\"}]}\n\n";
                         if (include_usage) {
                             end_ev += "data: {\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
                                       std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
+                                      "\",\"system_fingerprint\":\"" + json_escape(sys_fp) +
                                       "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(res.n_prompt) +
                                       ",\"completion_tokens\":" + std::to_string(res.n_gen) +
                                       ",\"total_tokens\":" + std::to_string(res.n_prompt + res.n_gen) +
@@ -1963,6 +2289,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 } else {
                     std::string resp = "{\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
                                        std::to_string(created) + ",\"model\":\"" + json_escape(model_name) +
+                                       "\",\"system_fingerprint\":\"" + json_escape(sys_fp) +
                                        "\",\"choices\":[{\"text\":\"" + json_escape(acc_text) +
                                        "\",\"index\":0,\"finish_reason\":\"" + res.finish_reason + "\"}],"
                                        "\"usage\":{\"prompt_tokens\":" + std::to_string(res.n_prompt) +
