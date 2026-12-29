@@ -31,13 +31,15 @@ set(NC_COMMON_FLAGS
     -include ${CMAKE_SOURCE_DIR}/core/platform/crt_compat.h
 )
 
-# Apply per-file SIMD flags: cpu/avx2/* -> -march=x86-64-v3, cpu/avx512/* -> -march=x86-64-v4 + VBMI/VNNI, else -march=native
+# Apply per-file SIMD flags: cpu/avx2/* -> -march=x86-64-v3, cpu/avx512/* -> -march=x86-64-v4 + VBMI/VNNI/BF16, else -march=native
 function(nc_apply_arch_flags target)
     get_target_property(srcs ${target} SOURCES)
     foreach(src ${srcs})
         get_filename_component(fname "${src}" NAME)
         if(src MATCHES "/avx2/" OR fname MATCHES "_avx2\\.cpp$")
             set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3")
+        elseif(fname MATCHES "bf16_gemm_avx512\\.cpp$")
+            set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v4;-mavx512bf16")
         elseif(src MATCHES "/avx512/" OR fname MATCHES "_avx512\\.cpp$")
             set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v4;-mavx512vbmi;-mavx512vnni")
         else()
@@ -70,6 +72,7 @@ file(GLOB NC_CORE_SRCS CONFIGURE_DEPENDS
     core/tier/*.cpp
     core/prefill/*.cpp
     core/spec/*.cpp
+    core/vision/*.cpp
     core/engine/*.cpp
 )
 
@@ -77,7 +80,7 @@ add_library(nc_core STATIC ${NC_CORE_SRCS})
 target_include_directories(nc_core PUBLIC ${NC_INCLUDES})
 target_compile_options(nc_core PRIVATE ${NC_COMMON_FLAGS})
 nc_apply_arch_flags(nc_core)
-target_link_libraries(nc_core PUBLIC nc_platform)
+target_link_libraries(nc_core PUBLIC nc_platform png jpeg webp)
 
 # Handling library sources (excluding cli/main.cpp)
 set(NC_HANDLING_SRCS

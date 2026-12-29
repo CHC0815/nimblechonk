@@ -497,6 +497,8 @@ void RadixCache::enforce_disk_budget() {
 
 bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
     if (!opts.enabled || !opts.disk_spillover || disk_dir_.empty() || !ck_) return false;
+    // Skip token-ID NVMe spillover for multimodal conversations (different images share [IMG]=10 token IDs)
+    if (chat_has_images(last_conv.msgs)) return false;
     if ((int)kv_ids.size() < std::max(1, opts.disk_min_tokens)) return false;
     if ((int)kv_ids.size() != eng.pos()) return false;
 
@@ -641,6 +643,19 @@ void RadixCache::clear(Engine* eng, DFlash2Gen* dflash) {
     last_conv.eos = false;
 }
 
+static bool same_parts(const std::vector<ContentPart>& a, const std::vector<ContentPart>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].kind != b[i].kind) return false;
+        if (a[i].kind == ContentPart::IMAGE) {
+            if (a[i].hash != b[i].hash) return false;
+        } else {
+            if (strip_space(a[i].text) != strip_space(b[i].text)) return false;
+        }
+    }
+    return true;
+}
+
 static bool conv_matches_prefix(const SavedConv& sc, const std::vector<ChatMessage>& msgs,
                                 const std::string& effort, const std::string& tools_json) {
     const size_t n = sc.msgs.size();
@@ -650,6 +665,7 @@ static bool conv_matches_prefix(const SavedConv& sc, const std::vector<ChatMessa
     for (size_t i = 0; i < n; ++i) {
         if (msgs[i].role != sc.msgs[i].role) return false;
         if (strip_space(msgs[i].content) != strip_space(sc.msgs[i].content)) return false;
+        if (!same_parts(msgs[i].parts, sc.msgs[i].parts)) return false;
         if (!same_tool_calls(msgs[i].tool_calls, sc.msgs[i].tool_calls)) return false;
     }
     const ChatMessage& am = msgs[n];
@@ -914,6 +930,10 @@ void RadixCache::record_turn(const Engine& eng, const std::vector<ChatMessage>& 
                              const std::vector<ToolCall>& calls, bool hit_eos) {
     if (hit_eos && (int)kv_ids.size() == eng.pos()) {
         last_conv.msgs = msgs;
+        // Drop raw encoded image bytes from saved history (keep hash/mime for msg-continue matching)
+        for (auto& m : last_conv.msgs)
+            for (auto& p : m.parts)
+                if (p.kind == ContentPart::IMAGE) { p.image.clear(); p.image.shrink_to_fit(); }
         last_conv.effort = effort;
         last_conv.tools_json = tools_json;
         last_conv.content = content;

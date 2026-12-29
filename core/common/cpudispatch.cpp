@@ -34,6 +34,15 @@ bool detect_avx512_hw() {
     return ((ebx & need_ebx) == need_ebx) && ((ecx & need_ecx) == need_ecx);
 }
 
+bool detect_avx512_bf16_hw() {
+    if (!detect_avx512_hw()) return false;
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    if (eax < 1) return false;
+    __cpuid_count(7, 1, eax, ebx, ecx, edx);
+    return ((eax >> 5) & 1u) != 0; // AVX512_BF16
+}
+
 bool env_forces_avx2() {
     const char* v = std::getenv("NC_CPU_KERNEL");
     if (!v || !*v) return false;
@@ -45,7 +54,7 @@ bool env_forces_avx2() {
     return v[4] == '\0';
 }
 
-// Bit 0 = initialized, bit 1 = hw_avx512, bit 2 = forced_avx2
+// Bit 0 = initialized, bit 1 = hw_avx512, bit 2 = forced_avx2, bit 3 = hw_avx512_bf16
 std::atomic<unsigned> g_state{0};
 
 unsigned load_state() {
@@ -53,7 +62,8 @@ unsigned load_state() {
     if (s & 1u) return s;
     const unsigned hw = detect_avx512_hw() ? 2u : 0u;
     const unsigned forced = env_forces_avx2() ? 4u : 0u;
-    s = 1u | hw | forced;
+    const unsigned bf16 = detect_avx512_bf16_hw() ? 8u : 0u;
+    s = 1u | hw | forced | bf16;
     g_state.store(s, std::memory_order_release);
     return s;
 }
@@ -61,10 +71,16 @@ unsigned load_state() {
 } // namespace
 
 bool cpu_has_avx512() { return (load_state() & 2u) != 0; }
+bool cpu_has_avx512_bf16() { return (load_state() & 8u) != 0; }
 
 bool cpu_use_avx512() {
     const unsigned s = load_state();
     return (s & 2u) != 0 && (s & 4u) == 0;
+}
+
+bool cpu_use_avx512_bf16() {
+    const unsigned s = load_state();
+    return (s & 8u) != 0 && (s & 4u) == 0;
 }
 
 bool cpu_avx2_forced() {
@@ -77,7 +93,8 @@ const char* cpu_kernel_name() { return cpu_use_avx512() ? "AVX-512" : "AVX2"; }
 void cpu_refresh_dispatch() {
     const unsigned hw = detect_avx512_hw() ? 2u : 0u;
     const unsigned forced = env_forces_avx2() ? 4u : 0u;
-    g_state.store(1u | hw | forced, std::memory_order_release);
+    const unsigned bf16 = detect_avx512_bf16_hw() ? 8u : 0u;
+    g_state.store(1u | hw | forced | bf16, std::memory_order_release);
 }
 
 } // namespace nc

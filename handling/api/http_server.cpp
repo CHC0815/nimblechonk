@@ -33,6 +33,7 @@
 #include "kernels/gpu/linear.h"
 #include "load/json.h"
 #include "tier/program_file.h"
+#include "vision/img_decode.h"
 
 namespace nc {
 namespace {
@@ -235,12 +236,54 @@ bool parse_messages_json(const Json& jmsgs, std::vector<ChatMessage>& out, std::
         if (const Json* jc = jm.find("content")) {
             if (jc->is_string()) m.content = jc->as_string();
             else if (jc->is_array()) {
+                bool saw_image = false;
                 for (size_t k = 0; k < jc->size(); ++k) {
                     const Json& p = jc->at(k);
-                    if (p.is_object() && p.string_or("type", "") == "text") {
-                        m.content += p.string_or("text", "");
+                    if (!p.is_object()) continue;
+                    const std::string ptype = p.string_or("type", "");
+                    if (ptype == "text" || ptype == "input_text") {
+                        const std::string t = p.string_or("text", "");
+                        m.content += t;
+                        if (!t.empty()) {
+                            ContentPart cp;
+                            cp.kind = ContentPart::TEXT;
+                            cp.text = t;
+                            m.parts.push_back(std::move(cp));
+                        }
+                    } else if (ptype == "image_url" || ptype == "input_image") {
+                        std::string url;
+                        if (const Json* ju = p.find("image_url")) {
+                            if (ju->is_string()) url = ju->as_string();
+                            else if (ju->is_object()) url = ju->string_or("url", "");
+                        } else if (const Json* ju2 = p.find("url"); ju2 && ju2->is_string()) {
+                            url = ju2->as_string();
+                        }
+                        if (url.empty()) { err = "image_url part is missing url"; return false; }
+                        ContentPart cp;
+                        cp.kind = ContentPart::IMAGE;
+                        if (!vision::parse_data_url(url, cp.mime, cp.image, &err)) return false;
+                        if (!vision::image_container_ok(cp.image.data(), cp.image.size(), &err)) return false;
+                        cp.hash = vision::content_hash64(cp.image.data(), cp.image.size());
+                        m.parts.push_back(std::move(cp));
+                        saw_image = true;
+                    } else if (ptype == "image") {
+                        // Anthropic-style {"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}
+                        const Json* src = p.find("source");
+                        if (!src || !src->is_object() || src->string_or("type", "") != "base64") {
+                            err = "image part requires base64 source";
+                            return false;
+                        }
+                        ContentPart cp;
+                        cp.kind = ContentPart::IMAGE;
+                        cp.mime = src->string_or("media_type", "image/png");
+                        if (!vision::base64_decode(src->string_or("data", ""), cp.image, &err)) return false;
+                        if (!vision::image_container_ok(cp.image.data(), cp.image.size(), &err)) return false;
+                        cp.hash = vision::content_hash64(cp.image.data(), cp.image.size());
+                        m.parts.push_back(std::move(cp));
+                        saw_image = true;
                     }
                 }
+                if (!saw_image) m.parts.clear();
             }
         }
         m.reasoning = jm.string_or("reasoning_content", jm.string_or("reasoning", ""));
@@ -470,6 +513,17 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                    phys_cores_used, phys_cores_total,
                    100.0 * (double)phys_cores_used / (double)std::max(1, phys_cores_total),
                    cpu_hard_cap_pct, hard_threads, cpu_soft_cap_pct, soft_threads);
+    }
+
+    // Native CPU Pixtral vision encoder (zero VRAM usage, zero slab eviction!)
+    if (vision::VisionEncoder::available(ck)) {
+        vision.reset(new vision::VisionEncoder(ck, hard_threads));
+        if (eo.verbose) {
+            const auto& vc = vision->config();
+            server_log("vision: Pixtral ViT ready on CPU (%d layers, %d-dim, patch %d, merge %dx%d, %s, %d threads, 0 MiB VRAM)",
+                       vc.num_layers, vc.hidden_size, vc.patch_size, vc.spatial_merge_size, vc.spatial_merge_size,
+                       vision->kernel_name(), vision->threads());
+        }
     }
 
     // TierOptions with hard RAM ceiling (default 0 = auto: total system RAM - 4 GiB) and SOFT OS MemAvailable reserve.
@@ -817,12 +871,44 @@ std::string Runtime::tier_summary(const Tiers::Stats& a, const Tiers::Stats& b, 
     return buf;
 }
 
+std::shared_ptr<vision::EncodedImage> Runtime::encode_image_cached(const ContentPart& part, std::string& err,
+                                                                   const std::function<bool()>& is_cancelled) {
+    if (!vision) {
+        err = "vision encoder not loaded (add vision.safetensors via tools/ncx_fetch_vision.py)";
+        return nullptr;
+    }
+    for (auto& e : vision_cache) {
+        if (e.hash == part.hash && e.img) {
+            e.last_used = ++vision_cache_clock;
+            return e.img;
+        }
+    }
+    auto enc = std::make_shared<vision::EncodedImage>();
+    if (!vision->encode_bytes(part.image.data(), part.image.size(), *enc, &err, is_cancelled)) {
+        return nullptr;
+    }
+    if (eo.verbose) {
+        server_log("vision [CPU %s]: encoded %dx%d -> %d img tokens (decode %.1f ms, prep %.1f ms, ViT %.0f ms, 0 MiB VRAM)",
+                   vision->kernel_name(), enc->merged_w * vision->config().patch_size * vision->config().spatial_merge_size,
+                   enc->merged_h * vision->config().patch_size * vision->config().spatial_merge_size,
+                   enc->num_tokens(), enc->decode_ms, enc->preprocess_ms, enc->encode_ms);
+    }
+    if (vision_cache.size() >= 8) {
+        auto victim = std::min_element(vision_cache.begin(), vision_cache.end(),
+                                       [](const VisionCacheEntry& a, const VisionCacheEntry& b) { return a.last_used < b.last_used; });
+        vision_cache.erase(victim);
+    }
+    vision_cache.push_back({part.hash, ++vision_cache_clock, enc});
+    return enc;
+}
+
 RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, const std::string& cache_mode,
                                    const SamplerParams& sp, int max_new, bool save_ckpt,
                                    Telemetry* tele, const std::function<bool(int)>& on_token,
                                    const std::function<void(int, int)>& on_prefill_progress,
                                    const std::function<bool()>& is_cancelled,
-                                   size_t sys_anchor) {
+                                   size_t sys_anchor,
+                                   const f32* const* embed_override) {
     RunResult res;
     res.n_prompt = (int)ids.size();
     res.n_cached = (int)common;
@@ -896,8 +982,9 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 if (is_cancelled && is_cancelled()) return true;
                 return false;
             };
+            const f32* const* ov_chunk = embed_override ? (embed_override + common + begin_idx) : nullptr;
             IngestStats is;
-            int got = eng->ingest(feed.data() + begin_idx, n_chunk, io_run, &is);
+            int got = eng->ingest(feed.data() + begin_idx, n_chunk, io_run, &is, ov_chunk);
             if (io_run.cancel()) {
                 radix.kv_ids.clear();
                 if (dflash) dflash->reset();
@@ -911,7 +998,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 io_low.host_keep_ram_gb = 0.35;
                 io_low.segment = std::min(n_chunk, 8192);
                 is = IngestStats{};
-                got = eng->ingest(feed.data() + begin_idx, n_chunk, io_low, &is);
+                got = eng->ingest(feed.data() + begin_idx, n_chunk, io_low, &is, ov_chunk);
                 if (io_low.cancel()) {
                     radix.kv_ids.clear();
                     if (dflash) dflash->reset();
@@ -937,7 +1024,9 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
                 return false;
             }
-            eng->step(feed[i], false);
+            const f32* ov_tok = embed_override ? embed_override[common + i] : nullptr;
+            if (ov_tok) eng->step_embed(ov_tok, false);
+            else eng->step(feed[i], false);
             if (dflash && eng->dflash_taps_dev()) {
                 const size_t tw = 5 * (size_t)eng->cfg().dim;
                 df_tap_tmp.resize(tw);
@@ -977,7 +1066,17 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
 
     const f32* logits = nullptr;
     const LogitCands* cd = nullptr;
-    auto step_logits = [&](int tk) {
+    auto step_logits = [&](int tk, const f32* ov = nullptr) {
+        if (ov) {
+            if (gs) {
+                cd = eng->step_embed_cands(ov, delta);
+                logits = cd ? nullptr : eng->fetch_logits();
+            } else {
+                cd = nullptr;
+                logits = eng->step_embed(ov, true);
+            }
+            return;
+        }
         if (gs) {
             cd = eng->step_cands(tk, delta);
             logits = cd ? nullptr : eng->fetch_logits();
@@ -994,7 +1093,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             res.finish_reason = "stop";
             return res;
         }
-        step_logits(feed.back());
+        const f32* ov_last = embed_override ? embed_override[common + feed.size() - 1] : nullptr;
+        step_logits(feed.back(), ov_last);
         radix.kv_ids.push_back(feed.back());
     }
     res.t_prefill = tp.sec();
@@ -1163,6 +1263,91 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
                                        Telemetry* tele, const std::function<bool(int)>& on_token,
                                        const std::function<void(int, int)>& on_prefill_progress,
                                        const std::function<bool()>& is_cancelled) {
+    if (chat_has_images(msgs)) {
+        if (!vision) {
+            RunResult err_res;
+            err_res.finish_reason = "stop";
+            return err_res;
+        }
+        const auto& vc = vision->config();
+        std::vector<std::shared_ptr<vision::EncodedImage>> encoded;
+        std::vector<ImageLayout> layouts;
+        std::string enc_err;
+
+        // Check if this extends the active live multimodal conversation (Tier 1 msg-continue: skips re-prefilling images!)
+        if (radix.extends_last_conv(*eng, msgs, effort, tools_json)) {
+            const size_t n_prev = radix.last_conv.msgs.size();
+            std::vector<int> ids = radix.kv_ids;
+            const size_t common = ids.size();
+            ids.push_back(eos_id);
+            std::vector<PromptEmbedRef> tail_refs;
+            int img_cursor = 0;
+            for (size_t i = n_prev + 1; i < msgs.size(); ++i) {
+                const ChatMessage& m = msgs[i];
+                if (m.role == "user") {
+                    for (const ContentPart& p : m.parts) {
+                        if (p.kind == ContentPart::IMAGE) {
+                            auto e = encode_image_cached(p, enc_err, is_cancelled);
+                            if (!e) {
+                                server_log("vision error: %s", enc_err.c_str());
+                                RunResult r; r.finish_reason = "stop"; return r;
+                            }
+                            layouts.push_back({e->merged_h, e->merged_w});
+                            encoded.push_back(std::move(e));
+                        }
+                    }
+                    chat_user_mm(tok, m, vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id,
+                                 layouts, img_cursor, ids, tail_refs);
+                } else if (m.role == "assistant") {
+                    chat_assistant(tok, m, ids);
+                } else {
+                    chat_tool_result(tok, m.content, ids);
+                }
+            }
+            std::vector<const f32*> embed_ov(ids.size(), nullptr);
+            const int dim = vision->text_dim();
+            for (const auto& r : tail_refs) {
+                embed_ov[r.token_index] = encoded[(size_t)r.image_ordinal]->embeds.data() + (size_t)r.patch_index * (size_t)dim;
+            }
+            return run_with_prefix(ids, common, "msg-continue", sp, max_new, false, tele, on_token,
+                                   on_prefill_progress, is_cancelled, 0,
+                                   tail_refs.empty() ? nullptr : embed_ov.data());
+        }
+
+        // Full multimodal prompt: encode all images on CPU (hash-cached) and build [IMG] token grid + embed_override
+        for (const ChatMessage& m : msgs) {
+            for (const ContentPart& p : m.parts) {
+                if (p.kind == ContentPart::IMAGE) {
+                    auto e = encode_image_cached(p, enc_err, is_cancelled);
+                    if (!e) {
+                        server_log("vision error: %s", enc_err.c_str());
+                        RunResult r; r.finish_reason = "stop"; return r;
+                    }
+                    layouts.push_back({e->merged_h, e->merged_w});
+                    encoded.push_back(std::move(e));
+                }
+            }
+        }
+        std::vector<PromptEmbedRef> refs;
+        std::vector<int> ids = build_prompt_mm(tok, msgs, effort, vc.image_token_id, vc.image_break_token_id,
+                                               vc.image_end_token_id, layouts, refs, tools_json);
+        std::vector<const f32*> embed_ov(ids.size(), nullptr);
+        const int dim = vision->text_dim();
+        for (const auto& r : refs) {
+            embed_ov[r.token_index] = encoded[(size_t)r.image_ordinal]->embeds.data() + (size_t)r.patch_index * (size_t)dim;
+        }
+        // Only reuse token-ID prefix strictly BEFORE the first image token (avoids [IMG]=10 collisions across different images!)
+        const size_t first_img = refs.empty() ? ids.size() : refs[0].token_index;
+        std::vector<int> pre_ids(ids.begin(), ids.begin() + (ptrdiff_t)first_img);
+        std::string mode;
+        size_t common = pre_ids.empty()
+                            ? (radix.clear(eng.get(), dflash.get()), mode = "cold-reset", (size_t)0)
+                            : radix.resolve_prefix_ids(*eng, dflash.get(), pre_ids, true, mode);
+        if (common > first_img) common = first_img;
+        return run_with_prefix(ids, common, mode, sp, max_new, false, tele, on_token,
+                               on_prefill_progress, is_cancelled, 0, embed_ov.data());
+    }
+
     size_t common = 0;
     std::string mode;
     std::vector<int> ids = radix.resolve_chat(*eng, dflash.get(), tok, eos_id, msgs, effort, tools_json, common, mode);
@@ -1332,17 +1517,38 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     } else if (!parse_messages_json(j.at("messages"), msgs, parse_err)) {
                         // parse_err set
                     } else {
-                        // Merge consecutive user messages (Pi and OpenAI clients may emit adjacent user turns)
+                        // Merge consecutive user messages (preserving multimodal parts if present)
                         std::vector<ChatMessage> merged;
                         for (auto& m : msgs) {
                             if (!merged.empty() && merged.back().role == "user" && m.role == "user") {
-                                if (!merged.back().content.empty() && !m.content.empty()) merged.back().content += "\n\n";
-                                merged.back().content += m.content;
+                                ChatMessage& prev = merged.back();
+                                if (!prev.parts.empty() || !m.parts.empty()) {
+                                    if (prev.parts.empty() && !prev.content.empty()) {
+                                        ContentPart cp; cp.kind = ContentPart::TEXT; cp.text = prev.content;
+                                        prev.parts.push_back(std::move(cp));
+                                    }
+                                    if (!prev.parts.empty() && (!m.parts.empty() || !m.content.empty())) {
+                                        ContentPart sep; sep.kind = ContentPart::TEXT; sep.text = "\n\n";
+                                        prev.parts.push_back(std::move(sep));
+                                    }
+                                    if (!m.parts.empty()) {
+                                        for (auto& p : m.parts) prev.parts.push_back(std::move(p));
+                                    } else if (!m.content.empty()) {
+                                        ContentPart cp; cp.kind = ContentPart::TEXT; cp.text = m.content;
+                                        prev.parts.push_back(std::move(cp));
+                                    }
+                                }
+                                if (!prev.content.empty() && !m.content.empty()) prev.content += "\n\n";
+                                prev.content += m.content;
                             } else {
                                 merged.push_back(std::move(m));
                             }
                         }
                         msgs = std::move(merged);
+
+                        if (chat_has_images(msgs) && !rt.vision) {
+                            parse_err = "image input received, but this checkpoint has no vision_encoder weights (run tools/ncx_fetch_vision.py to add vision.safetensors)";
+                        }
 
                         effort = j.string_or("reasoning_effort", def_effort);
                         if (effort != "low" && effort != "high" && effort != "max") effort = def_effort;

@@ -62,6 +62,7 @@ nimblechonk/
 │   ├── tier/                     # Exclusive 3-tier VRAM/RAM/SSD pager + online EMA/IDF active clustering
 │   ├── prefill/                  # Layer-major segmented prefill + graded io_uring ring
 │   ├── spec/                     # Certified draft-head + optional Quantized DFlash2 drafter
+│   ├── vision/                   # Native CPU Pixtral ViT (1.67B, AVX-512 BF16 / AVX2, 0 MiB VRAM) + PNG/JPEG/WebP decoder
 │   └── engine/                   # Single-thread CUDA-context Engine + CUDA graphs + doorbell overlap
 ├── handling/                     # Part 2 — Serving, caching, config & UI
 │   ├── config/                   # Zero-dependency nested YAML config + CLI overrides
@@ -173,6 +174,14 @@ Online exponential-forgetting EMA + IDF cluster weighting runs asynchronously on
 
 ```bash
 nimblechonk topics-build --traces data/routing-traces.bin --out data/experts-topics.bin --clusters 64
+```
+
+### Native CPU Vision (Pixtral ViT — 0 MiB VRAM)
+
+NimbleChonk supports OpenAI `image_url` (`data:image/...;base64,...`) and Anthropic base64 `image` inputs natively on CPU using hardware **AVX-512 BF16 (`vdpbf16ps`)** with an **AVX2 FMA** fallback (`libpng`/`libjpeg`/`libwebp`/BMP), keeping **0 MiB** of GPU VRAM occupied and preserving your full expert slab. To add `vision.safetensors` (~3.3 GB) to an existing `.ncxmodel` bundle without re-downloading the full model:
+
+```bash
+python3 tools/ncx_fetch_vision.py --repo synthetic0x/NemoChonk-Nano-95B-A7B-Heretic --out-dir ~/models/heretic-mxfp4.ncxmodel
 ```
 
 ### Opt-in Quantized DFlash2 Speculative Decoding

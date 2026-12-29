@@ -21,6 +21,7 @@
 #include "tier/tprov.h"
 #include "tokenizer/chat.h"
 #include "tokenizer/tekken.h"
+#include "vision/vision.h"
 
 namespace nc {
 
@@ -56,6 +57,14 @@ struct Runtime {
     MtpPolicy mtp_policy;
     std::unique_ptr<DFlash2Gen> dflash;
     DFlash2Config dflash_cfg;
+    std::unique_ptr<vision::VisionEncoder> vision;
+    struct VisionCacheEntry {
+        u64 hash = 0;
+        u64 last_used = 0;
+        std::shared_ptr<vision::EncodedImage> img;
+    };
+    std::vector<VisionCacheEntry> vision_cache;
+    u64 vision_cache_clock = 0;
     int eos_id = 2;
     RadixCache radix;
     std::atomic<bool>* stop_flag = nullptr;
@@ -85,12 +94,16 @@ struct Runtime {
 
     static std::string tier_summary(const Tiers::Stats& a, const Tiers::Stats& b, int n_gen);
 
+    std::shared_ptr<vision::EncodedImage> encode_image_cached(const ContentPart& part, std::string& err,
+                                                              const std::function<bool()>& is_cancelled = {});
+
     RunResult run_with_prefix(const std::vector<int>& ids, size_t common, const std::string& cache_mode,
                               const SamplerParams& sp, int max_new, bool save_ckpt,
                               Telemetry* tele, const std::function<bool(int)>& on_token,
                               const std::function<void(int, int)>& on_prefill_progress = {},
                               const std::function<bool()>& is_cancelled = {},
-                              size_t sys_anchor = 0);
+                              size_t sys_anchor = 0,
+                              const f32* const* embed_override = nullptr);
 
     RunResult run_completion(const std::vector<int>& ids, const SamplerParams& sp, int max_new,
                              bool reuse_kv, const std::function<bool(int)>& on_token,

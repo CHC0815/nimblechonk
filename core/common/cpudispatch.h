@@ -10,8 +10,14 @@ namespace nc {
 // True iff CPUID reports AVX-512 F, BW, VL, VBMI and VNNI AND the OS enabled AVX + AVX-512 state in XCR0.
 bool cpu_has_avx512();
 
+// True iff cpu_has_avx512() AND CPUID leaf 7 subleaf 1 reports AVX512_BF16 (Zen 4/5, Sapphire Rapids+).
+bool cpu_has_avx512_bf16();
+
 // True iff the runtime should dispatch to the AVX-512 kernels (cpu_has_avx512() && NC_CPU_KERNEL != "avx2").
 bool cpu_use_avx512();
+
+// True iff the runtime should use hardware AVX-512 BF16 (vdpbf16ps) kernels.
+bool cpu_use_avx512_bf16();
 
 // True iff the CPU supports AVX-512 but NC_CPU_KERNEL=avx2 forced the AVX2 path.
 bool cpu_avx2_forced();
