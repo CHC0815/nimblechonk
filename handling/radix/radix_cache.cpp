@@ -340,6 +340,65 @@ void RadixCache::load_disk_index() {
         disk_entries_.push_back(std::move(e));
     }
     if (dirty) save_disk_index();
+
+    // Load optional sidecar conv.bin so nvme-msg-continue survives server restarts!
+    std::ifstream cfs(disk_dir_ + "/conv.bin", std::ios::binary);
+    if (cfs) {
+        char cmagic[8] = {};
+        u32 ccount = 0;
+        cfs.read(cmagic, 8);
+        cfs.read(reinterpret_cast<char*>(&ccount), sizeof(ccount));
+        auto read_str = [&](std::string& s) -> bool {
+            u32 len = 0;
+            cfs.read(reinterpret_cast<char*>(&len), sizeof(len));
+            if (!cfs || len > (32u << 20)) return false;
+            s.resize(len);
+            if (len > 0) cfs.read(&s[0], (std::streamsize)len);
+            return (bool)cfs;
+        };
+        auto read_calls = [&](std::vector<ToolCall>& calls) -> bool {
+            u32 nc = 0;
+            cfs.read(reinterpret_cast<char*>(&nc), sizeof(nc));
+            if (!cfs || nc > 1024) return false;
+            calls.resize(nc);
+            for (u32 j = 0; j < nc; ++j) {
+                if (!read_str(calls[j].name) || !read_str(calls[j].arguments)) return false;
+            }
+            return true;
+        };
+        if (cfs && memcmp(cmagic, "NCRXCNV1", 8) == 0 && ccount <= 4096) {
+            for (u32 i = 0; i < ccount; ++i) {
+                u64 hash = 0;
+                u32 n_msgs = 0;
+                u8 eos_b = 0;
+                cfs.read(reinterpret_cast<char*>(&hash), sizeof(hash));
+                cfs.read(reinterpret_cast<char*>(&eos_b), 1);
+                cfs.read(reinterpret_cast<char*>(&n_msgs), sizeof(n_msgs));
+                if (!cfs || n_msgs > 65536) break;
+                SavedConv sc;
+                sc.eos = (eos_b != 0);
+                if (!read_str(sc.effort) || !read_str(sc.tools_json) ||
+                    !read_str(sc.content) || !read_str(sc.reasoning) ||
+                    !read_calls(sc.calls)) break;
+                sc.msgs.resize(n_msgs);
+                bool ok = true;
+                for (u32 m = 0; m < n_msgs; ++m) {
+                    if (!read_str(sc.msgs[m].role) || !read_str(sc.msgs[m].content) ||
+                        !read_str(sc.msgs[m].reasoning) || !read_calls(sc.msgs[m].tool_calls)) {
+                        ok = false; break;
+                    }
+                }
+                if (!ok) break;
+                for (auto& de : disk_entries_) {
+                    if (de.prefix_hash == hash) {
+                        de.has_conv = true;
+                        de.conv = std::move(sc);
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 void RadixCache::save_disk_index() const {
@@ -367,6 +426,50 @@ void RadixCache::save_disk_index() const {
         (void)rename(tmp.c_str(), dst.c_str());
     } else {
         (void)unlink(tmp.c_str());
+    }
+
+    // Persist sidecar conv.bin so nvme-msg-continue restores across server restarts
+    std::string ctmp = disk_dir_ + "/conv.bin.tmp";
+    std::string cdst = disk_dir_ + "/conv.bin";
+    std::ofstream cfs(ctmp, std::ios::binary | std::ios::trunc);
+    if (cfs) {
+        auto write_str = [&](const std::string& s) {
+            u32 len = (u32)s.size();
+            cfs.write(reinterpret_cast<const char*>(&len), sizeof(len));
+            if (len > 0) cfs.write(s.data(), (std::streamsize)len);
+        };
+        auto write_calls = [&](const std::vector<ToolCall>& calls) {
+            u32 nc = (u32)calls.size();
+            cfs.write(reinterpret_cast<const char*>(&nc), sizeof(nc));
+            for (const auto& tc : calls) { write_str(tc.name); write_str(tc.arguments); }
+        };
+        u32 ccount = 0;
+        for (const auto& e : disk_entries_) if (e.has_conv && e.conv.eos) ccount++;
+        cfs.write("NCRXCNV1", 8);
+        cfs.write(reinterpret_cast<const char*>(&ccount), sizeof(ccount));
+        for (const auto& e : disk_entries_) {
+            if (!e.has_conv || !e.conv.eos) continue;
+            u8 eos_b = 1;
+            u32 n_msgs = (u32)e.conv.msgs.size();
+            cfs.write(reinterpret_cast<const char*>(&e.prefix_hash), sizeof(e.prefix_hash));
+            cfs.write(reinterpret_cast<const char*>(&eos_b), 1);
+            cfs.write(reinterpret_cast<const char*>(&n_msgs), sizeof(n_msgs));
+            write_str(e.conv.effort);
+            write_str(e.conv.tools_json);
+            write_str(e.conv.content);
+            write_str(e.conv.reasoning);
+            write_calls(e.conv.calls);
+            for (const auto& m : e.conv.msgs) {
+                write_str(m.role);
+                write_str(m.content);
+                write_str(m.reasoning);
+                write_calls(m.tool_calls);
+            }
+        }
+        cfs.flush();
+        cfs.close();
+        if (cfs) (void)rename(ctmp.c_str(), cdst.c_str());
+        else (void)unlink(ctmp.c_str());
     }
 }
 
@@ -461,6 +564,32 @@ bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
 // RAM Checkpoint Eviction (LRU leaf-first, preserving shared ancestors & "root")
 // =================================================================================================
 
+// Safe bottom-up compaction of cur's children ONLY (never frees cur or walks up to parent -> zero UAF!)
+static void trie_compact_children(RadixNode* cur) {
+    if (!cur) return;
+    size_t i = 0;
+    while (i < cur->children.size()) {
+        RadixNode* ch = cur->children[i].get();
+        trie_compact_children(ch);
+        if (!ch->has_state() && ch->children.empty()) {
+            cur->children.erase(cur->children.begin() + (ptrdiff_t)i);
+            continue;
+        }
+        if (!ch->has_state() && ch->children.size() == 1) {
+            std::unique_ptr<RadixNode> only = std::move(ch->children[0]);
+            std::vector<int> merged;
+            merged.reserve(ch->edge_ids.size() + only->edge_ids.size());
+            merged.insert(merged.end(), ch->edge_ids.begin(), ch->edge_ids.end());
+            merged.insert(merged.end(), only->edge_ids.begin(), only->edge_ids.end());
+            only->edge_ids = std::move(merged);
+            only->parent = cur;
+            cur->children[i] = std::move(only);
+            continue; // re-check promoted child
+        }
+        ++i;
+    }
+}
+
 size_t RadixCache::evict_ram_checkpoints(size_t keep_count, bool keep_root_only) {
     size_t evicted = 0;
     std::vector<RadixNode*> nodes;
@@ -474,14 +603,7 @@ size_t RadixCache::evict_ram_checkpoints(size_t keep_count, bool keep_root_only)
                 evicted++;
             }
         }
-        // Post-order prune of empty leaves/single-child chains (no pointer invalidation)
-        std::function<void(RadixNode*)> prune_post = [&](RadixNode* cur) {
-            for (size_t i = cur->children.size(); i > 0; --i) {
-                prune_post(cur->children[i - 1].get());
-            }
-            if (cur != root_.get()) trie_prune_empty(cur);
-        };
-        if (root_) prune_post(root_.get());
+        trie_compact_children(root_.get());
         return evicted;
     }
 
@@ -504,10 +626,10 @@ size_t RadixCache::evict_ram_checkpoints(size_t keep_count, bool keep_root_only)
         if (!victim) break;
         victim->state.clear();
         victim->state.shrink_to_fit();
-        trie_prune_empty(victim);
         nodes.erase(nodes.begin() + (ptrdiff_t)victim_idx);
         evicted++;
     }
+    if (evicted > 0) trie_compact_children(root_.get());
     return evicted;
 }
 
