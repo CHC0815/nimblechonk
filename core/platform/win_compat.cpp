@@ -760,6 +760,19 @@ void nc_platform_unpin_thread() {
 }
 BOOL SetThreadPriority(HANDLE, int) { return TRUE; }
 
+// Logical CPUs of the efficiency cores of a hybrid Intel processor ("16-27"), 0 on every other processor.
+static DWORD_PTR efficiency_cpu_mask() {
+    std::ifstream f("/sys/devices/cpu_atom/cpus");
+    DWORD_PTR mask = 0;
+    for (int a; f >> a;) {
+        int b = a;
+        if (f.peek() == '-') { f.get(); f >> b; }
+        for (int i = a; i <= b && i < 64; ++i) mask |= 1ull << i;
+        if (f.peek() == ',') f.get();
+    }
+    return mask;
+}
+
 BOOL GetLogicalProcessorInformationEx(LOGICAL_PROCESSOR_RELATIONSHIP rel, PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX buf, DWORD* len) {
     if (!len) return FALSE;
     if (rel != RelationProcessorCore) { *len = 0; return FALSE; }
@@ -783,6 +796,7 @@ BOOL GetLogicalProcessorInformationEx(LOGICAL_PROCESSOR_RELATIONSHIP rel, PSYSTE
         g_last_err = ERROR_INSUFFICIENT_BUFFER;
         return FALSE;
     }
+    const DWORD_PTR ecpus = efficiency_cpu_mask();
     size_t idx = 0;
     for (const auto& [k, mask] : cores) {
         auto* p = &buf[idx++];
@@ -792,6 +806,7 @@ BOOL GetLogicalProcessorInformationEx(LOGICAL_PROCESSOR_RELATIONSHIP rel, PSYSTE
         p->Processor.GroupCount = 1;
         p->Processor.GroupMask[0].Group = 0;
         p->Processor.GroupMask[0].Mask = mask;
+        p->Processor.EfficiencyClass = ecpus && !(mask & ecpus) ? 1 : 0;   // higher = more performant
     }
     *len = need;
     return TRUE;
