@@ -303,7 +303,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
             std::string p2 = (cfg.tiering.expfile2 == "auto")
                                  ? find_data_file(exe_dir, root_dir, "experts2.ncx")
                                  : resolve_path(root_dir, cfg.tiering.expfile2);
-            if (!p2.empty() && cpu->fast() && cpu->avx512() && cpu->threads() >= 3) {
+            if (!p2.empty() && cpu->fast() && cpu->threads() >= 3) {
                 to.expfile2_path = p2;
             }
         }

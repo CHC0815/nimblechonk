@@ -43,13 +43,15 @@ set(NC_COMMON_FLAGS
     -include ${CMAKE_SOURCE_DIR}/core/platform/crt_compat.h
 )
 
-# Apply per-file SIMD flags: cpu/avx2/* -> -march=x86-64-v3, cpu/avx512/* -> -march=x86-64-v4 + VBMI/VNNI/BF16, else -march=native
+# Apply per-file SIMD flags: cpu/avx2/* -> -march=x86-64-v3, cpu/avxvnni/* -> x86-64-v3 + AVX-VNNI, cpu/avx512/* -> -march=x86-64-v4 + VBMI/VNNI/BF16, else -march=native
 function(nc_apply_arch_flags target)
     get_target_property(srcs ${target} SOURCES)
     foreach(src ${srcs})
         get_filename_component(fname "${src}" NAME)
         if(src MATCHES "/avx2/" OR fname MATCHES "_avx2\\.cpp$")
             set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3")
+        elseif(src MATCHES "/avxvnni/")
+            set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3;-mavxvnni")
         elseif(fname MATCHES "bf16_gemm_avx512\\.cpp$")
             set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v4;-mavx512bf16")
         elseif(src MATCHES "/avx512/" OR fname MATCHES "_avx512\\.cpp$")
@@ -79,6 +81,7 @@ file(GLOB NC_CORE_SRCS CONFIGURE_DEPENDS
     core/kernels/gpu/ampere/*.cpp
     core/kernels/cpu/*.cpp
     core/kernels/cpu/avx512/*.cpp
+    core/kernels/cpu/avxvnni/*.cpp
     core/kernels/cpu/avx2/*.cpp
     core/expfile/*.cpp
     core/tier/*.cpp
@@ -150,6 +153,13 @@ target_include_directories(t_linux_uring PRIVATE ${NC_INCLUDES})
 target_compile_options(t_linux_uring PRIVATE ${NC_COMMON_FLAGS})
 nc_apply_arch_flags(t_linux_uring)
 target_link_libraries(t_linux_uring PRIVATE nc_platform)
+
+# Compact expert kernels (AVX2 / AVX-VNNI / AVX-512) against the scalar canonical evaluator
+add_executable(t_compact tests/t_compact.cpp)
+target_include_directories(t_compact PRIVATE ${NC_INCLUDES})
+target_compile_options(t_compact PRIVATE ${NC_COMMON_FLAGS})
+nc_apply_arch_flags(t_compact)
+target_link_libraries(t_compact PRIVATE nc_core)
 
 # GPU KV window compaction + YAML config unit test
 add_executable(t_radix_kv tests/t_radix_kv.cpp)

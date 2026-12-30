@@ -395,7 +395,7 @@ struct BenchCtx {
         to.topics_path = first_existing({"assets/experts-topics.bin", "data/experts-topics.bin"});
         to.expfile_path = first_existing({"data/experts.ncx", "experts.ncx"});
         std::string ef2 = first_existing({"data/experts2.ncx", "experts2.ncx"});
-        if (!ef2.empty() && cpu->fast() && cpu->avx512() && cpu->threads() >= 3) to.expfile2_path = ef2;
+        if (!ef2.empty() && cpu->fast() && cpu->threads() >= 3) to.expfile2_path = ef2;
         setenv("NC_TOPICS_ANY_IDENT", "1", 0);
         to.verbose = false;
         fprintf(stderr, "bench_dflash2: CPU %d/%d phys cores | RAM arena %.2f GiB (cap %.1f, hard reserve %.1f) | VRAM floor %.0f MiB / soft %.0f MiB\n",

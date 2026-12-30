@@ -217,8 +217,8 @@
 //   of the slab) take the version-1 file when it is in use (canonical bytes exactly as before), else the
 //   compact file (cx::expand, then from_record).
 //   Fallbacks, in order: compact file -> version-1 file -> checkpoint shards. A compact file refused at open (missing,
-//   partial, foreign identity, other layout version or encoder, incomplete, truncated, damaged head or spot-checked record,
-//   or the CPU cannot run the compact kernel) leaves the arena raw: the engine runs exactly as without the option. A read
+//   partial, foreign identity, other layout version or encoder, incomplete, truncated, damaged head or spot-checked record)
+//   leaves the arena raw: the engine runs exactly as without the option. A read
 //   of the compact file that fails at run time (error, short read, structural check, checksum with expfile2_verify) is
 //   re-issued from the version-1 file (or the shards) by the I/O thread, the compact file is dropped for the rest of the
 //   run (one warning line), and since the arena is compact the raw record is then encoded into the slot on the I/O thread

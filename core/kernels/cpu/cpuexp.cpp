@@ -86,8 +86,7 @@ CpuExperts::~CpuExperts() {
     delete impl_;
 }
 
-bool CpuExperts::avx512() const { return fast_ && impl_->use_avx512; }
-const char* CpuExperts::kernel_name() const { return fast_ ? impl_->pool->kernel_name() : "generic"; }
+const char* CpuExperts::kernel_name() const { return fast_ ? cpu_kernel_name() : "generic"; }
 
 void CpuExperts::reset_pool(int threads, bool leave_first_core) {
     if (!fast_) return;
@@ -185,8 +184,7 @@ void CpuExperts::evaluate_each(const f32* r, const u8* const* records, int n, f3
 
 void CpuExperts::evaluate_each_alt(const f32* r, const u8* const* records, const u8* alt, const ek::AltKernel* ak, int n, f32* const* y) {
     if (n < 0) die("CpuExperts::evaluate_each_alt: n = %d", n);
-    if (!fast_ || !ak || !impl_->use_avx512)
-        die("CpuExperts::evaluate_each_alt: the second record layout needs the fast kernel with AVX-512 (Nano dimensions) and its kernel");
+    if (!fast_ || !ak) die("CpuExperts::evaluate_each_alt: the second record layout needs the fast kernel (Nano dimensions) and its kernel");
     if (!alt) {                                      // every record is of the second layout
         if (impl_->ones.size() < (size_t)n) impl_->ones.assign((size_t)n, 1);
         alt = impl_->ones.data();
@@ -199,14 +197,13 @@ void CpuExperts::evaluate_each_start(const f32* r, const u8* const* records, con
     if (n < 1) die("CpuExperts::evaluate_each_start: n = %d (at least 1)", n);
     if (started_) die("CpuExperts::evaluate_each_start: the previous start was not joined");
     if (fast_) {
-        if (ak && !impl_->use_avx512) die("CpuExperts::evaluate_each_start: the second record layout needs the AVX-512 kernel");
         if (ak && !alt) {                                // every record is of the second layout
             if (impl_->ones.size() < (size_t)n) impl_->ones.assign((size_t)n, 1);
             alt = impl_->ones.data();
         }
         impl_->pool->evaluate_each_start(r, records, alt, ak, n, y);
     } else {
-        if (ak) die("CpuExperts::evaluate_each_start: the second record layout needs the fast kernel (Nano dimensions, AVX-512)");
+        if (ak) die("CpuExperts::evaluate_each_start: the second record layout needs the fast kernel (Nano dimensions)");
         st_r_ = r; st_rec_ = records; st_n_ = n; st_y_ = y;     // the generic path evaluates everything in the join
     }
     started_ = true;
@@ -215,11 +212,10 @@ void CpuExperts::evaluate_pair_start(const f32* r0, const f32* r1, const u8* con
     if (n < 1) die("CpuExperts::evaluate_pair_start: n = %d (at least 1)", n);
     if (started_) die("CpuExperts::evaluate_pair_start: the previous start was not joined");
     if (fast_) {
-        if (ak && !impl_->use_avx512) die("CpuExperts::evaluate_pair_start: the second record layout needs the AVX-512 kernel");
         if (ak && impl_->ones.size() < (size_t)n) impl_->ones.assign((size_t)n, 1);
         impl_->pool->evaluate_pair_start(r0, r1, records, ak ? impl_->ones.data() : nullptr, ak, n, y);
     } else {
-        if (ak) die("CpuExperts::evaluate_pair_start: the second record layout needs the fast kernel (Nano dimensions, AVX-512)");
+        if (ak) die("CpuExperts::evaluate_pair_start: the second record layout needs the fast kernel (Nano dimensions)");
         st_r_ = r0; st_r1_ = r1; st_rec_ = records; st_n_ = n; st_y_ = y;
     }
     started_ = true;
@@ -228,11 +224,10 @@ void CpuExperts::evaluate_batch_start(const f32* const* rs, int B, const u8* con
     if (n < 1 || B < 1 || B > 8) die("CpuExperts::evaluate_batch_start: n=%d B=%d", n, B);
     if (started_) die("CpuExperts::evaluate_batch_start: the previous start was not joined");
     if (fast_) {
-        if (ak && !impl_->use_avx512) die("CpuExperts::evaluate_batch_start: the second record layout needs the AVX-512 kernel");
         if (ak && impl_->ones.size() < (size_t)n) impl_->ones.assign((size_t)n, 1);
         impl_->pool->evaluate_batch_start(rs, B, records, ak ? impl_->ones.data() : nullptr, ak, n, y);
     } else {
-        if (ak) die("CpuExperts::evaluate_batch_start: the second record layout needs the fast kernel (Nano dimensions, AVX-512)");
+        if (ak) die("CpuExperts::evaluate_batch_start: the second record layout needs the fast kernel (Nano dimensions)");
         st_rs_ = rs; st_B_ = B; st_rec_ = records; st_n_ = n; st_y_ = y;
     }
     started_ = true;

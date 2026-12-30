@@ -13,6 +13,7 @@
 //
 // Compiled with -march=x86-64-v3 (no AVX-512 instructions) and `#pragma clang fp contract(off)`.
 #include "expert_kernel_avx2.h"
+#include "canon.h"
 
 #include <cmath>
 #include <cstring>
@@ -46,35 +47,6 @@ constexpr Tbl1Avx2 TBL1_256{};
 EK_INLINE __m256 scale8(const uint8_t* p) {
     const __m256i v = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)p)), 23);
     return _mm256_castsi256_ps(_mm256_max_epu32(v, _mm256_set1_epi32(0x00400000)));
-}
-
-// 8-lane canonical activation, bit-for-bit identical to canon::act(z, 0.125f, 16.0f) and AVX-512 act_ps.
-EK_INLINE __m256 act_ps_avx2(__m256 z) {
-    const __m256 zero = _mm256_setzero_ps();
-    // MAXPS returns its second operand when the first is NaN or (-0, +0): max(NaN, 0) = +0, max(-0, +0) = +0.
-    const __m256 zz = _mm256_max_ps(z, zero);
-    const __m256 a = _mm256_min_ps(_mm256_mul_ps(zz, _mm256_set1_ps(0.125f)), _mm256_set1_ps(40.0f));
-    const __m256 na = _mm256_sub_ps(zero, a);
-    const __m256 n = _mm256_round_ps(_mm256_mul_ps(na, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693145751953125f), na);
-    r = _mm256_fnmadd_ps(n, _mm256_set1_ps(1.428606765330187e-06f), r);
-    __m256 q = _mm256_set1_ps(1.0f / 5040);
-    q = _mm256_fmadd_ps(q, r, _mm256_set1_ps(1.0f / 720));
-    q = _mm256_fmadd_ps(q, r, _mm256_set1_ps(1.0f / 120));
-    q = _mm256_fmadd_ps(q, r, _mm256_set1_ps(1.0f / 24));
-    q = _mm256_fmadd_ps(q, r, _mm256_set1_ps(1.0f / 6));
-    q = _mm256_fmadd_ps(q, r, _mm256_set1_ps(0.5f));
-    const __m256 rr = _mm256_mul_ps(r, r);
-    const __m256 p = _mm256_fmadd_ps(rr, q, r);
-    // n is an exact integer in [-58, 0], so n + 127 is in [69, 127] (always a normal fp32 exponent).
-    const __m256 s = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23));
-    const __m256 sm1 = _mm256_sub_ps(s, _mm256_set1_ps(1.0f));
-    const __m256 em1 = _mm256_fmadd_ps(s, p, sm1);
-    const __m256 num = _mm256_sub_ps(zero, em1);
-    const __m256 den = _mm256_add_ps(_mm256_set1_ps(2.0f), em1);
-    const __m256 t = _mm256_div_ps(num, den);
-    const __m256 c = _mm256_mul_ps(t, _mm256_set1_ps(16.0f));
-    return _mm256_mul_ps(c, c);
 }
 
 // Decode 8 MXFP4 codes (low 4 bits of each i32 lane) to exact IEEE floats (including -0.0f for code 8).
@@ -361,7 +333,52 @@ void reduce_eval_avx2(Worker* workers, int nthreads, float* out, Stats& st) {
     for (int c = 0; c < NO / 8; c++) _mm256_storeu_ps(out + 8 * c, acc[c]);
 }
 
-const KernelOps kOpsAvx2 = {task_w1_avx2, task_w2_avx2, reduce_each_avx2, reduce_eval_avx2, nullptr};
+// canon::quant_block for the 24 blocks of an input, bit-identical for every input (tests/t_compact.cpp): as
+// quantise_p2_avx512, but 2^k is applied as two factors because k reaches 171. Both products are exact, or so small that
+// they round to 0 either way.
+void quantise_p2_avx2(const float* x, XDigits& q) {
+    const __m256 Q = _mm256_set1_ps((float)canon::QMAX), nQ = _mm256_set1_ps(-(float)canon::QMAX);
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i c128 = _mm256_set1_epi32(128), order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (int b = 0; b < NB1; b++) {
+        const float* xb = x + 32 * b;
+        __m256 mx = _mm256_setzero_ps();                     // MAXPS returns its second operand when the first is NaN
+        for (int i = 0; i < 4; i++) mx = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(xb + 8 * i), abs_mask), mx);
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        const float m = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehdup_ps(m4)));
+        int k = 0;
+        if (m > 0.0f && m <= 3.4028234663852886e38f) {
+            k = 22 - std::ilogb(m);
+            if (std::ldexp(m, k) > (float)canon::QMAX) k--;
+        }
+        const __m256 f1 = _mm256_set1_ps(std::ldexp(1.0f, k / 2)), f2 = _mm256_set1_ps(std::ldexp(1.0f, k - k / 2));
+        __m256i X[4];
+        for (int i = 0; i < 4; i++) {
+            __m256 v = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xb + 8 * i), f1), f2);
+            v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            v = _mm256_blendv_ps(nQ, v, _mm256_cmp_ps(v, nQ, _CMP_GT_OQ));     // NaN -> -QMAX
+            X[i] = _mm256_cvtps_epi32(_mm256_min_ps(v, Q));
+        }
+        for (int t = 0; t < 3; t++) {
+            __m256i d[4], sum = _mm256_setzero_si256();
+            for (int i = 0; i < 4; i++) {
+                d[i] = _mm256_srai_epi32(_mm256_slli_epi32(X[i], 24), 24);     // the signed low byte
+                sum = _mm256_add_epi32(sum, d[i]);
+                X[i] = _mm256_srai_epi32(_mm256_add_epi32(X[i], c128), 8);     // (X - d) >> 8
+            }
+            const __m256i bytes = _mm256_packs_epi16(_mm256_packs_epi32(d[0], d[1]), _mm256_packs_epi32(d[2], d[3]));
+            _mm256_storeu_si256((__m256i*)(q.d[t] + 32 * b), _mm256_permutevar8x32_epi32(bytes, order));
+            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
+            q.corr[t][b] = -12 * _mm_cvtsi128_si32(s4);
+        }
+        q.half_step[b] = std::ldexp(1.0f, -k - 1);
+    }
+}
+
+const KernelOps kOpsAvx2 = {task_w1_avx2, task_w2_avx2, reduce_each_avx2, reduce_eval_avx2, quantise_p2_avx2};
 
 } // namespace
 

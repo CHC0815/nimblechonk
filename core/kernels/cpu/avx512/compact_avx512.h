@@ -1,7 +1,6 @@
 // compact_avx512.h - the AVX-512 kernel of the compact expert record (compact.h), in its own translation unit
 // (compact_avx512.cpp, compiled with the AVX-512 sets by build.ps1). Call it only when nc::cpu_has_avx512() is true:
-// compact.cpp does (cx::alt_kernel() is null and cx::Pool refuses to evaluate without AVX-512). There is no AVX2 form:
-// on a processor without AVX-512 the RAM arena holds the first expert file's records, evaluated by the AVX2 kernel.
+// compact.cpp does. Processors without AVX-512 run ../avxvnni/compact_avxvnni.h or ../avx2/compact_avx2.h.
 #pragma once
 #include "compact.h"
 #include "expert_kernel.h"
