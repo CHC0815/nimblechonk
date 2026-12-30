@@ -107,3 +107,46 @@ python3 tests/t_replay.py
 - `refill_ms` measures blocking expert refill during decode. `io_wait_ms` measures time spent waiting for expert reads in the tier provider's finish step.
 - Decode routing counts are split across `vram_hits`, `ram_hits`, `misses` and `inflight`. Promotions move experts into VRAM, evictions drop RAM records to SSD.
 - `mtp_pct` is the share of kept pairs among kept and dropped pairs. It is null if no pair ran.
+
+## Cold prefill and VRAM refill (2026-12-30)
+
+Three consecutive fresh server starts on the same i7-14700 and RTX 5070 Ti, using the Base bundle, default CPU dispatch,
+no disk spillover and a new usage file each time. The baseline was `6127944` (already includes the replay fix).
+The next run changed only compact expert conversion. The final run also reserved extra RAM slots for VRAM handovers
+and limited the initial blocking refill to 32 ms. The servers started with 2,196, 2,213 and 2,214 VRAM slots respectively.
+
+For each build, nine distinct greedy requests generated 256 tokens each. All started with zero cached tokens.
+The short group covers 837–1,180 tokens (six prompts), the medium group 7,476 and 8,499 tokens, and the long
+group a single prompt of 31,318 tokens. Values within groups are medians. TTFT uses the internal server timer.
+Wall time includes generation and the HTTP round trip. One run per variant limits the precision of small differences.
+
+| Metric | Baseline | Direct AVX2 | Direct AVX2 + RAM reserve and staged refill |
+|---|---:|---:|---:|
+| Short TTFT | 2.908 s | 2.163 s | 2.164 s |
+| Short GPU idle during expert reads | 1.988 s | 0.791 s | 0.783 s |
+| Short blocking refill | 208 ms | 120 ms | 32 ms |
+| Short longest token gap | 260 ms | 172 ms | 77 ms |
+| Short wall time | 4.951 s | 4.079 s | 3.903 s |
+| Medium TTFT | 4.058 s | 3.451 s | 3.497 s |
+| Medium wall time | 6.182 s | 5.489 s | 5.362 s |
+| Long TTFT | 10.028 s | 9.830 s | 10.089 s |
+| Long wall time | 12.723 s | 12.471 s | 11.958 s |
+| Total decode misses across nine requests | 363 | 397 | 0 |
+| Total wall time across nine requests | 55.74 s | 49.11 s | 46.24 s |
+
+The final run took 17.1% less wall time in total. The RAM arena grew from 37.79 to 40.92 GiB.
+The 32 ms budget covers the blocking phase only. Remaining uploads continue during decode.
+The long prompt's TTFT rose by 0.6% over baseline. The short and medium groups benefited most from faster conversion.
+We did not measure the extra RAM and the shorter refill budget independently.
+
+For this comparison, concatenate `core/engine/*.cpp` in filename order at `6127944` and use the following character
+ranges with the suffix and settings from the previous section. Run each once per server, in order.
+
+```python
+ranges = [(0, 3000), (5000, 8000), (10000, 13000), (15000, 18000), (20000, 23000),
+          (25000, 28000), (35000, 60000), (65000, 90000), (100000, 200000)]
+```
+
+The standalone `build/t_compact --file experts2.ncx 100` conversion benchmark measured 930 µs per expert before
+and 355 µs after the change on one thread. The conversion tests compare all output bytes with expansion followed
+by the raw AVX2 inverse conversion for aligned and unaligned destinations, including synthetic all-dead records.

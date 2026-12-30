@@ -239,9 +239,7 @@ void expand(const u8* cxr, u8* raw, u8* dead_out) {
 
 void to_canonical(const u8* cxr, u8* canonical) {
     if (cpu_use_avx512()) { avx512::to_canonical(cxr, canonical, 2); return; }
-    if (tl_buf.size() < RAW_BYTES) tl_buf.resize(RAW_BYTES);
-    expand(cxr, tl_buf.data());
-    unconvert_fast_avx2(tl_buf.data(), canonical);
+    compact_to_canonical_avx2(cxr, canonical);
 }
 
 bool check_against_raw(const u8* cxr, const u8* raw, std::string* why, RawCheck* st) {

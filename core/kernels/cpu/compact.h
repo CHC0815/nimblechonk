@@ -112,9 +112,8 @@ size_t encode(const u8* raw, u8* out, Info* info = nullptr, const u8* drop_overr
 // codes and its W1 row are not stored). dead (optional, [4096]) receives the dead mask.
 void expand(const u8* cx, u8* raw, u8* dead = nullptr);
 // compact -> CANONICAL (checkpoint) bytes [RAW_BYTES] in one pass: exactly the bytes that expand() followed by the raw
-// record's inverse conversion (ek::unconvert_expert) gives. `canonical` should be 64-byte aligned: the AVX-512 form then
-// writes it past the caches (streaming stores), so that a record made for a copy to the GPU leaves nothing in them. Without
-// AVX-512: the two steps, through a buffer of the thread. Thread-safe.
+// record's inverse conversion (ek::unconvert_expert) gives. Align canonical to 64 bytes to allow streaming stores
+// for GPU uploads on both AVX2 and AVX-512. Thread-safe.
 void to_canonical(const u8* cx, u8* canonical);
 // Compares a compact record with the RAW record it claims to represent, byte for byte on everything the compact form
 // stores (the codes and scale bytes of every live W1 row, every live W2 column, the W2 scale bytes of every block that

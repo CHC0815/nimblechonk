@@ -141,6 +141,16 @@ static void check_records(ek::Pool& pool, const std::vector<const u8*>& recs, co
     }
 }
 
+static void check_conversion(const u8* rec, const std::string& what) {
+    Buf a(ek::RECORD_BYTES + 1), b(ek::RECORD_BYTES), ex(ek::RECORD_BYTES);
+    cx::expand(rec, ex.p);
+    unconvert_fast_avx2(ex.p, b.p);
+    cx::to_canonical(rec, a.p);
+    check(!memcmp(a.p, b.p, ek::RECORD_BYTES), what + ": to_canonical = expand + unconvert");
+    compact_to_canonical_avx2(rec, a.p + 1);
+    check(!memcmp(a.p + 1, b.p, ek::RECORD_BYTES), what + ": unaligned AVX2 conversion");
+}
+
 static void test_synthetic(ek::Pool& pool) {
     Rng r(1);
     const struct { int distinct; double dead; } cases[] = {{1, 0}, {2, -1}, {4, .3}, {8, -1}, {16, -1}, {24, -1}, {255, .5}, {2, 1}, {4, .97}};
@@ -152,6 +162,7 @@ static void test_synthetic(ek::Pool& pool) {
         std::string why;
         const std::string what = "synthetic, " + std::to_string(c.distinct) + " scales, " + std::to_string(info.n_live) + " live units";
         check(cx::validate(rec.p, len, &why) && cx::check_against_raw(rec.p, raw.p, &why), what + ": round trip " + why);
+        check_conversion(rec.p, what);
         if (c.dead == 1) {                                   // nothing live: every row is +0
             std::vector<float> x = make_input(r, 0), y(ek::NO, NAN), zero(ek::NO, 0.0f);
             for (const Kernel& k : kernels()) {
@@ -162,11 +173,6 @@ static void test_synthetic(ek::Pool& pool) {
             continue;
         }
         check_records(pool, {rec.p}, what, r);
-        Buf a(ek::RECORD_BYTES), b(ek::RECORD_BYTES), ex(ek::RECORD_BYTES);
-        cx::to_canonical(rec.p, a.p);
-        cx::expand(rec.p, ex.p);
-        unconvert_fast_avx2(ex.p, b.p);
-        check(!memcmp(a.p, b.p, ek::RECORD_BYTES), what + ": to_canonical = expand + unconvert");
     }
 }
 
@@ -231,6 +237,7 @@ static int run_file(const std::string& path, int n) {
         recs.push_back(store.back().p);
     }
     fclose(f);
+    for (int i = 0; i < n; ++i) check_conversion(recs[i], "file record " + std::to_string(i));
     Rng r(3);
     ek::Pool::Options po;
     po.leave_first_core = true;

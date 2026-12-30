@@ -5,4 +5,5 @@
 namespace nc {
 size_t convert_fast_avx2(const u8* can, u8* rec, bool nt);
 void unconvert_fast_avx2(const u8* rec, u8* can);
+void compact_to_canonical_avx2(const u8* rec, u8* can);
 } // namespace nc

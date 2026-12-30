@@ -258,7 +258,14 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     ram -= (double)std::max(0, std::min(eo.emb_cache, c.vocab) - 5120) * (double)c.dim * 2.0;
     ram = std::max(0.0, ram);
 
-    to.ram_bytes = (size_t)std::min(rest, ram);
+    // A layer-major pass temporarily displaces VRAM experts. Leave room in
+    // the compact arena for up to 1024 more records (about 3.2 GiB), only
+    // from surplus beyond the normal placement, OS reserve and ingest budget.
+    // These are empty slots, not duplicate weights.
+    const size_t loan_slots = std::min<size_t>(eo.vram_slots, 1024);
+    const double surplus = std::max(0.0, ram - rest - std::max(0.0, cfg.core.ingest_keep_ram_gb) * 1e9);
+    const double loan_bytes = ck.is_ncxmodel ? std::min(surplus, (double)loan_slots * rec) : 0.0;
+    to.ram_bytes = (size_t)(std::min(rest, ram) + loan_bytes);
     to.vram_slots = eo.vram_slots;
     to.usage_path = resolve_path(root_dir, cfg.tiering.usage_path);
     to.n_moe = 0;
@@ -337,6 +344,10 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     tpo.heat_auto_tokens = ((double)to.ram_bytes < 19.0 * gib) ? 0 : 16384;
     tpo.heat_alpha = 0.75;
     tpo.ingest_refill = IngestRefill::after;
+    // When the arena can absorb a typical prefill handover, upload the
+    // hottest experts first, then let per-token promotions fill the rest.
+    if (ck.is_ncxmodel && tiers->n_ram_slots() + tiers->n_vram_slots() >= tiers->n_managed() + 768)
+        tpo.ingest_refill_ms = 32;
     tpo.ingest_vacate_drop = true;
     tpo.verbose = eo.verbose;
 

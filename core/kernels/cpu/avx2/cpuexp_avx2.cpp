@@ -2,7 +2,9 @@
 #include "cpuexp_avx2.h"
 
 #include "expert_kernel.h"
+#include "compact.h"
 
+#include <algorithm>
 #include <cstring>
 #include <immintrin.h>
 
@@ -289,6 +291,150 @@ void unconvert_fast_avx2(const u8* rec, u8* can) {
             tr32_bytes(in, out);
             for (int n = 0; n < 32; n++) _mm256_storeu_si256((__m256i*)(w2s + (size_t)(32 * u + n) * NB2 + 32 * s), out[n]);
         }
+}
+
+namespace {
+
+// Each eight-field group occupies exactly w bytes. Gather pairs of adjacent
+// bytes, multiply each word to shift its field to bit 8, then look up 16 scales.
+struct ScaleBits {
+    alignas(16) u8 gather[5][16]{};
+    alignas(16) uint16_t mul[5][8]{};
+    constexpr ScaleBits() {
+        for (int w = 1; w <= 4; ++w)
+            for (int i = 0; i < 8; ++i) {
+                gather[w][2 * i] = w * i / 8;
+                gather[w][2 * i + 1] = w * i / 8 + 1;
+                mul[w][i] = 1u << (8 - w * i % 8);
+            }
+    }
+};
+constexpr ScaleBits bits{};
+
+const u8* unpack_scales(const u8* p, int vectors, u8* dst) {
+    const int w = *p++;
+    if (w == 0) {
+        memset(dst, *p, 16 * vectors);
+        return p + 1;
+    }
+    if (w == 8) {
+        memcpy(dst, p, 16 * vectors);
+        return p + 16 * vectors;
+    }
+    const __m128i palette = _mm_loadu_si128((const __m128i*)p);
+    p += 1 << w;
+    const __m128i mask = _mm_set1_epi8((1 << w) - 1);
+    const __m128i gather = _mm_load_si128((const __m128i*)bits.gather[w]);
+    const __m128i mul = _mm_load_si128((const __m128i*)bits.mul[w]);
+    auto fields = [&](const u8* src) {
+        // The compact layout guarantees TAIL_PAD beyond the last scale unit.
+        const __m128i v = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)src), gather);
+        return _mm_srli_epi16(_mm_mullo_epi16(v, mul), 8);
+    };
+    for (int i = 0; i < vectors; ++i, p += 2 * w) {
+        const __m128i idx = _mm_packus_epi16(fields(p), fields(p + w));
+        _mm_storeu_si128((__m128i*)(dst + 16 * i), _mm_shuffle_epi8(palette, _mm_and_si128(idx, mask)));
+    }
+    return p;
+}
+
+} // namespace
+
+// Direct compact -> checkpoint layout. Expand only scales and column pointers,
+// so the reader and promotion threads need no full-size intermediate record.
+void compact_to_canonical_avx2(const u8* rec, u8* can) {
+    cx::Header header;
+    memcpy(&header, rec, sizeof header);
+    u8* w1s = can + CANON_W1_NIB;
+    u8* w2n = w1s + CANON_W1_SCALE;
+    u8* w2s = w2n + CANON_W2_NIB;
+    const bool nt = ((uintptr_t)can & 63) == 0;
+    alignas(64) static constexpr u8 zero_col[W2_COL_BYTES] = {};
+    alignas(32) u8 scales[NB2][NO] = {};
+    const u8* columns[NH];
+    const u8* sp = rec + header.scales_off;
+    int prefix = 0;
+    for (int u = 0; u < cx::NTASK; ++u) {
+        u64 mask;
+        memcpy(&mask, rec + cx::MASK_OFF + 8 * u, 8);
+        int live[64], n = 0;
+        for (int k = 0; k < 64; ++k) {
+            const int j = 64 * u + k;
+            if ((mask >> k) & 1) {
+                columns[j] = rec + header.w2_off + (prefix + n) * W2_COL_BYTES;
+                live[n++] = j;
+            } else {
+                columns[j] = zero_col;
+                memset(w1s + j * NB1, 127, NB1);
+                for (int i = 0; i < NI / 2; i += 32) put(can + j * (NI / 2) + i, _mm256_setzero_si256(), nt);
+            }
+        }
+        const u8* codes = rec + cx::CODES_OFF + prefix * (NI / 2);
+        prefix += n;
+        for (int start = 0; start < n; start += 16) {
+            const int rows = std::min(n - start, 16);
+            // Full groups alternate 256-byte tiles in pairs. A trailing
+            // singleton or short group has contiguous tiles (compact.h).
+            const bool paired = start < (n / 32) * 32;
+            const int stride = paired ? 512 : 16 * rows;
+            const u8* group = codes + (paired ? (start / 32) * 32 * (NI / 2) + (start % 32) * 16 : start * (NI / 2));
+            alignas(16) u8 s[NB1 * 16];
+            sp = unpack_scales(sp, NB1, s);
+            for (int l = 0; l < rows; ++l)
+                for (int b = 0; b < NB1; ++b) w1s[live[start + l] * NB1 + b] = s[16 * b + l];
+
+            for (int offset = 0; offset < rows; offset += 8) {
+                const int count = std::min(8, rows - offset);
+                const __m256i valid =
+                    _mm256_cmpgt_epi32(_mm256_set1_epi32(count), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+                for (int b = 0; b < NB1; b += 2) {
+                    __m256i in[8], out[8];
+                    for (int q = 0; q < 8; ++q) {
+                        const u8* src = group + (b + q / 4) * stride + 4 * (rows * (q % 4) + offset);
+                        in[q] = w1_nib_inv(count == 8 ? ld(src) : _mm256_maskload_epi32((const int*)src, valid));
+                    }
+                    tr8_dwords(in, out);
+                    for (int l = 0; l < count; ++l) put(can + live[start + offset + l] * (NI / 2) + b * 16, out[l], nt);
+                }
+            }
+        }
+        for (int half = 0; half < 2; ++half)
+            if ((uint32_t)(mask >> (32 * half))) sp = unpack_scales(sp, NO / 16, scales[2 * u + half]);
+    }
+
+    // Two adjacent 64-column tasks complete a cache line of every W2 row.
+    const __m256i low = _mm256_set1_epi8(15);
+    for (int j = 0; j < NH; j += 128) {
+        for (int h = 0; h < NO; h += 64) {
+            __m256i even[2][32], odd[2][32];
+            for (int half = 0; half < 2; ++half) {
+                __m256i a[32], b[32];
+                for (int c = 0; c < 32; ++c) {
+                    const int col = j + 64 * half + 2 * c;
+                    a[c] = ld(columns[col] + h / 2);
+                    b[c] = ld(columns[col + 1] + h / 2);
+                }
+                tr32_bytes(a, even[half]);
+                tr32_bytes(b, odd[half]);
+            }
+            for (int i = 0; i < 32; ++i) {
+                u8* row = w2n + (h + 32 * (i / 16) + i % 16) * (NH / 2) + j / 2;
+                for (int half = 0; half < 2; ++half) {
+                    const __m256i e = even[half][i], o = odd[half][i];
+                    put(row + half * 32, sel(low, e, _mm256_slli_epi16(o, 4)), nt);
+                    put(row + half * 32 + 16 * (NH / 2), sel(low, _mm256_srli_epi16(e, 4), o), nt);
+                }
+            }
+        }
+    }
+    for (int o = 0; o < NO; o += 32)
+        for (int b = 0; b < NB2; b += 32) {
+            __m256i in[32], out[32];
+            for (int i = 0; i < 32; ++i) in[i] = ld(scales[b + i] + o);
+            tr32_bytes(in, out);
+            for (int i = 0; i < 32; ++i) put(w2s + (o + i) * NB2 + b, out[i], false);
+        }
+    if (nt) _mm_sfence();
 }
 
 } // namespace nc
