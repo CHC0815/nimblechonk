@@ -62,6 +62,7 @@ struct CpuExperts {
     // a no-op on the generic path. Measurement (`nc abbench`: thread placement on / off on a loaded engine).
     void   reset_pool(int threads, bool leave_first_core);
     // ek::Tuning::vec_quant / tail of the pool, between calls; kept by reset_pool. Same rows, bit for bit; time only.
+    // On a hybrid processor tail is always on: a task claimed ahead by an E-core would hold up the end of the call.
     void   set_pool_tuning(bool vec_quant, bool tail);
     size_t record_bytes() const { return rec_bytes_; }    // == expert_bytes(cfg) on both paths
 

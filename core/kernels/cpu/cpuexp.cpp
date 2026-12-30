@@ -104,7 +104,7 @@ void CpuExperts::reset_pool(int threads, bool leave_first_core) {
 void CpuExperts::set_pool_tuning(bool vec_quant, bool tail) {
     impl_->vec_quant = vec_quant;
     impl_->tail = tail;
-    if (impl_->pool) { impl_->pool->tuning.vec_quant = vec_quant; impl_->pool->tuning.tail = tail; }
+    if (impl_->pool) { impl_->pool->tuning.vec_quant = vec_quant; impl_->pool->tuning.tail = tail || impl_->pool->hybrid(); }
 }
 
 int CpuExperts::threads() const { return fast_ ? impl_->pool->threads() : 1; }

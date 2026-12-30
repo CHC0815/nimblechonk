@@ -256,6 +256,8 @@ public:
     const char* kernel_name() const;
     // One line describing where the threads were placed (logical CPU numbers of processor group 0), for the load log.
     const char* placement() const;
+    // True when the pool runs on cores of different performance classes (a hybrid processor, placed by leave_first_core).
+    bool hybrid() const;
     // Affinity mask the pool gave worker t (0 = the constructing thread), whether or not it was applied (tests).
     uint64_t thread_mask(int t) const;
 

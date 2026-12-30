@@ -269,7 +269,7 @@ struct Pool::Impl {
     std::string where;             // Pool::placement()
     HANDLE sem = nullptr;
     int64_t spin_ticks = 0;
-    bool pin = true;
+    bool pin = true, hybrid = false;
     DWORD caller_tid = 0;
     DWORD_PTR caller_old_mask = 0;
 
@@ -489,6 +489,7 @@ Pool::Pool(const Options& opt) : impl_(new Impl) {
         if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sysm) || !proc) proc = ~(DWORD_PTR)0;
         const std::vector<UsableCore> cores = usable_cores(proc);
         const int C = (int)cores.size();
+        for (const UsableCore& c : cores) I.hybrid |= c.eff != cores[0].eff;
         int e = 0;                                           // engine core: the last of the most performant class
         for (int i = 0; i < C; i++) if (cores[(size_t)i].eff >= cores[(size_t)e].eff) e = i;
         const int s = C >= 3 ? (e == 0 ? 1 : 0) : -1;        // the core left to the system
@@ -536,6 +537,7 @@ Pool::Pool(const Options& opt) : impl_(new Impl) {
 }
 
 const char* Pool::kernel_name() const { return impl_->use_avx512 ? "AVX-512" : "AVX2"; }
+bool Pool::hybrid() const { return impl_->hybrid; }
 const char* Pool::placement() const { return impl_->where.c_str(); }
 uint64_t Pool::thread_mask(int t) const { return t >= 0 && t < impl_->nthreads ? (uint64_t)impl_->tmask[(size_t)t] : 0; }
 
