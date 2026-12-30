@@ -71,7 +71,8 @@ void Telemetry::append_log(const std::string& line) {
 void Telemetry::record_request(const std::string& cid, const char* endpoint,
                                int n_prompt, int n_cached, int n_gen,
                                double t_prefill, double t_gen,
-                               const std::string& finish_reason, const std::string& cache_mode) {
+                               const std::string& finish_reason, const std::string& cache_mode,
+                               const DecodeMetrics& metrics) {
     double gen_tps = t_gen > 0.0 ? (double)n_gen / t_gen : 0.0;
     double pre_tps = t_prefill > 0.0 ? (double)(n_prompt - n_cached) / t_prefill : 0.0;
     double dur = t_prefill + t_gen;
@@ -101,6 +102,7 @@ void Telemetry::record_request(const std::string& cid, const char* endpoint,
     live_prefill_s = 0.0;
     live_prefill_tps = 0.0;
 
+    last_metrics = metrics;
     last_decode_tps = gen_tps;
     last_prefill_tps = pre_tps;
     last_prompt_tokens = n_prompt;
@@ -164,8 +166,24 @@ std::string Telemetry::to_metrics_json() {
              live_prefill_done, live_prefill_total, live_prefill_s, live_prefill_tps);
     s += buf;
 
+    const auto& m = last_metrics;
     snprintf(buf, sizeof(buf),
-             "\"last\":{\"decode_tps\":%.2f,\"prefill_tps\":%.2f,"
+             "\"last\":{\"id\":\"%s\",\"ttft_ms\":%.3f,"
+             "\"gap_p50_ms\":%.4f,\"gap_p95_ms\":%.4f,\"gap_p99_ms\":%.4f,\"gap_max_ms\":%.4f,"
+             "\"ingest_wait_ms\":%.3f,\"ingest_gpu_idle_ms\":%.3f,"
+             "\"refill_ms\":%.3f,\"io_wait_ms\":%.3f,"
+             "\"vram_hits\":%llu,\"ram_hits\":%llu,\"misses\":%llu,\"inflight\":%llu,"
+             "\"promotions\":%llu,\"evictions\":%llu,\"mtp_kept\":%llu,\"mtp_dropped\":%llu,",
+             recent_reqs.empty() ? "" : json_escape(recent_reqs.front().id).c_str(), m.ttft_ms,
+             m.gap_p50_ms, m.gap_p95_ms, m.gap_p99_ms, m.gap_max_ms,
+             m.ingest_wait_ms, m.ingest_gpu_idle_ms, m.refill_ms, m.io_wait_ms,
+             (unsigned long long)m.vram_hits, (unsigned long long)m.ram_hits,
+             (unsigned long long)m.misses, (unsigned long long)m.inflight,
+             (unsigned long long)m.promotions, (unsigned long long)m.evictions,
+             (unsigned long long)m.mtp_kept, (unsigned long long)m.mtp_dropped);
+    s += buf;
+    snprintf(buf, sizeof(buf),
+             "\"decode_tps\":%.2f,\"prefill_tps\":%.2f,"
              "\"prompt_tokens\":%d,\"cached_tokens\":%d,\"gen_tokens\":%d,"
              "\"prefill_s\":%.4f,\"gen_s\":%.4f,\"cache_mode\":\"%s\",\"finish_reason\":\"%s\"},",
              last_decode_tps, last_prefill_tps,

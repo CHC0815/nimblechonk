@@ -1127,16 +1127,19 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
             if (msgs.size() <= sc.msgs.size()) continue;
             if (!same_message_prefix(sc.msgs, msgs, sc.msgs.size())) continue;
             RadixNode* anchor = trie_find_exact_state(kv_ids, sc.pre_gen_pos);
+            if (!anchor) anchor = trie_find_exact_state(kv_ids, sc.pre_gen_pos - 1);
             if (!anchor) continue;
 
             // Rewind ONLY to the pre-generation checkpoint of turn `ri`, preserving all earlier KV & [THINK]!
             eng.rewind(anchor->state, (int)anchor->depth);
             if (dflash) dflash->rewind((int)anchor->depth);
-            trie_reconstruct_ids(anchor, kv_ids);
+            // Preserve the complete prompt for replay, including the final token
+            // when the checkpoint precedes it. Only the restored prefix is cached.
+            ids.assign(kv_ids.begin(), kv_ids.begin() + sc.pre_gen_pos);
+            kv_ids.resize(anchor->depth);
             anchor->hits++;
             anchor->last_used = ++ckpt_clock;
 
-            ids = kv_ids;
             render_messages_tail(tok, msgs, sc.msgs.size(), ids);
             if (ids.size() > kv_ids.size()) {
                 recent_convs_.resize(ri);

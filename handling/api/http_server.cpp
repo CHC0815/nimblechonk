@@ -664,7 +664,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 }
 
                 tele.record_request(cid, "/v1/chat/completions", res.n_prompt, res.n_cached, res.n_gen,
-                                    res.t_prefill, res.t_gen, res.finish_reason, res.cache_mode);
+                                    res.t_prefill, res.t_gen, res.finish_reason, res.cache_mode, res.metrics);
                 rt.update_telemetry(tele);
 
                 double gen_tps = res.t_gen > 0 ? res.n_gen / res.t_gen : 0.0;
@@ -813,7 +813,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 }
 
                 tele.record_request(cid, "/v1/completions", res.n_prompt, res.n_cached, res.n_gen,
-                                    res.t_prefill, res.t_gen, res.finish_reason, res.cache_mode);
+                                    res.t_prefill, res.t_gen, res.finish_reason, res.cache_mode, res.metrics);
                 rt.update_telemetry(tele);
 
                 double gen_tps = res.t_gen > 0 ? res.n_gen / res.t_gen : 0.0;

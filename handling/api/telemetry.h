@@ -16,6 +16,14 @@ namespace nc {
 std::string json_escape(std::string_view s);
 std::string now_hms();
 
+struct DecodeMetrics {
+    double ttft_ms = 0, gap_p50_ms = 0, gap_p95_ms = 0, gap_p99_ms = 0, gap_max_ms = 0;
+    double ingest_wait_ms = 0, ingest_gpu_idle_ms = 0;
+    double refill_ms = 0, io_wait_ms = 0;
+    u64 vram_hits = 0, ram_hits = 0, misses = 0, inflight = 0;
+    u64 promotions = 0, evictions = 0, mtp_kept = 0, mtp_dropped = 0;
+};
+
 struct RequestRecord {
     std::string id;
     std::string time_str;
@@ -66,6 +74,7 @@ struct Telemetry {
     double live_prefill_s = 0.0;
     double live_prefill_tps = 0.0;
 
+    DecodeMetrics last_metrics;
     double last_decode_tps = 0.0;
     double last_prefill_tps = 0.0;
     int last_prompt_tokens = 0;
@@ -157,7 +166,8 @@ struct Telemetry {
     void record_request(const std::string& cid, const char* endpoint,
                         int n_prompt, int n_cached, int n_gen,
                         double t_prefill, double t_gen,
-                        const std::string& finish_reason, const std::string& cache_mode);
+                        const std::string& finish_reason, const std::string& cache_mode,
+                        const DecodeMetrics& metrics);
     std::string to_metrics_json();
     std::string to_health_json();
 };

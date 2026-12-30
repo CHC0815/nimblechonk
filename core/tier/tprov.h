@@ -463,6 +463,7 @@ class TierProvider : public ExpertProvider {
         t_.refill_done();
         t_.hold_promoted(hold_);
         last_ingest_refill_ms_ = t.ms();
+        total_refill_ms_ += last_ingest_refill_ms_;
         if (o_.verbose) {
             int in_vram = 0;
             for (int g = 0; g < t_.n_managed(); g++) in_vram += t_.tier_of(g) == Tiers::VRAM;
@@ -472,6 +473,7 @@ class TierProvider : public ExpertProvider {
     }
 
   public:
+    double total_refill_ms() const { return total_refill_ms_; }
     int last_ingest_fills() const { return last_ingest_fills_; }
     double last_ingest_refill_ms() const { return last_ingest_refill_ms_; }
 
@@ -540,6 +542,7 @@ class TierProvider : public ExpertProvider {
     bool in_pass_ = false;             // between ingest_begin() and ingest_end(), a pass (not a loan of VRAM only)
     int burst_in_ = 0;                 // IngestRefill::after: token steps until refill_now() (0 = none due)
     int last_ingest_fills_ = 0;         // VRAM slots filled by the refill after the last ingestion
+    double total_refill_ms_ = 0;
     double last_ingest_refill_ms_ = 0;
     // IngestHeat exact / mix during a pass: prompt length (0 = nothing reported yet), per-token weights, their sum, and
     // the weighted uses per managed expert

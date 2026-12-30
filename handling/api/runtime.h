@@ -35,6 +35,7 @@ struct RunResult {
     std::string finish_reason = "length";
     std::string cache_mode = "cold-reset";
     bool hit_eos = false;
+    DecodeMetrics metrics;
     Tiers::Stats t0, t1, t2;
 };
 

@@ -753,6 +753,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 }
             }
             if (got == n_chunk) {
+                res.metrics.ingest_wait_ms += 1000 * is.sec_wait_reads;
+                res.metrics.ingest_gpu_idle_ms += 1000 * is.sec_gpu_idle_reads;
                 emit_prog(n_chunk, n_chunk);
                 radix.kv_ids.insert(radix.kv_ids.end(),
                                     feed.begin() + (ptrdiff_t)begin_idx,
@@ -833,6 +835,10 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         }
     };
 
+    // Identical requests must replay the final token to obtain fresh logits.
+    // Keep one checkpoint per turn, retaining the old boundary at the minimum size.
+    const bool save_before_last = save_ckpt && first < feed.size() &&
+        (int)radix.kv_ids.size() >= radix.opts.min_checkpoint_tokens;
     if (first < feed.size()) {
         if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
             res.t_prefill = tp.sec();
@@ -840,6 +846,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             res.finish_reason = "stop";
             return res;
         }
+        if (save_before_last) radix.save_checkpoint(*eng);
         const f32* ov_last = embed_override ? embed_override[common + feed.size() - 1] : nullptr;
         step_logits(feed.back(), ov_last);
         radix.kv_ids.push_back(feed.back());
@@ -848,8 +855,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     res.t1 = tiers->stats();
 
     if (max_new <= 0) {
-        if (save_ckpt) radix.save_checkpoint(*eng);
-    maybe_compact_kv_window();
+        if (save_ckpt && !save_before_last) radix.save_checkpoint(*eng);
+        maybe_compact_kv_window();
         res.t2 = res.t1;
         return res;
     }
@@ -857,7 +864,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     int tok_id = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : smp.sample(logits, vocab);
     if (tok_id < 0) tok_id = smp.sample(eng->fetch_logits(), vocab);
 
-    if (save_ckpt) radix.save_checkpoint(*eng);
+    if (save_ckpt && !save_before_last) radix.save_checkpoint(*eng);
     maybe_compact_kv_window();
 
     if (tele) {
@@ -872,12 +879,48 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         tele->live_tokens = (int)radix.kv_ids.size();
     }
 
+    // Measure delivery to the callback, including certification bursts and stalls.
+    const auto pairs = eng->stats().pair;
+    const double refill_start = tprov->total_refill_ms();
+    std::vector<double> gaps;
+    gaps.reserve(std::min(max_new - 1, 4096));
+    double previous = 0;
+    auto& m = res.metrics;
+    auto emit_token = [&](int id) {
+        const double now = tp.ms();
+        if (previous == 0) m.ttft_ms = now;
+        else gaps.push_back(now - previous);
+        previous = now;
+        return on_token(id);
+    };
     Timer tg;
+    auto finish_decode = [&]() {
+        res.t_gen = tg.sec();
+        res.t2 = tiers->stats();
+        m.refill_ms = tprov->total_refill_ms() - refill_start;
+        m.io_wait_ms = res.t2.ms_wait - res.t1.ms_wait;
+        m.vram_hits = res.t2.hits_vram - res.t1.hits_vram;
+        m.ram_hits = res.t2.hits_ram - res.t1.hits_ram;
+        m.misses = res.t2.misses - res.t1.misses;
+        m.inflight = res.t2.pf_used_inflight - res.t1.pf_used_inflight;
+        m.promotions = res.t2.promotions - res.t1.promotions;
+        m.evictions = res.t2.evictions - res.t1.evictions;
+        m.mtp_kept = eng->stats().pair.kept - pairs.kept;
+        m.mtp_dropped = eng->stats().pair.dropped - pairs.dropped;
+        if (!gaps.empty()) {
+            std::sort(gaps.begin(), gaps.end());
+            auto percentile = [&](size_t p) { return gaps[(p * gaps.size() - 1) / 100]; };
+            m.gap_p50_ms = percentile(50);
+            m.gap_p95_ms = percentile(95);
+            m.gap_p99_ms = percentile(99);
+            m.gap_max_ms = gaps.back();
+        }
+    };
     auto stopped = [&]() { return stop_flag && stop_flag->load(); };
 
     if (dflash && dflash->loaded() && max_new > 1) {
         res.n_gen = 1;
-        bool cont = on_token(tok_id);
+        bool cont = emit_token(tok_id);
         if (tok_id == eos_id) {
             res.finish_reason = "stop";
             res.hit_eos = true;
@@ -901,11 +944,11 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 if (tid == eos_id) {
                     res.finish_reason = "stop";
                     res.hit_eos = true;
-                    on_token(tid);
+                    emit_token(tid);
                     return false;
                 }
                 if (stopped()) { res.finish_reason = "length"; return false; }
-                if (!on_token(tid)) { res.finish_reason = "stop"; return false; }
+                if (!emit_token(tid)) { res.finish_reason = "stop"; return false; }
                 return true;
             }, &dfst, [&](int fed_tid) {
                 // Exact kv_ids tracking: only tokens committed into Engine KV cache
@@ -919,8 +962,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             }
         }
         NC_ASSERT((int)radix.kv_ids.size() == eng->pos());
-        res.t_gen = tg.sec();
-        res.t2 = tiers->stats();
+        finish_decode();
         return res;
     }
 
@@ -950,7 +992,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             tele->ram_avail_gib = nc_platform_mem_available_gib();
         }
 
-        bool keep_going = on_token(tok_id);
+        bool keep_going = emit_token(tok_id);
         if (tok_id == eos_id) {
             res.finish_reason = "stop";
             res.hit_eos = true;
@@ -988,8 +1030,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     if ((int)radix.kv_ids.size() > eng->pos()) radix.kv_ids.resize((size_t)eng->pos());
     NC_ASSERT((int)radix.kv_ids.size() == eng->pos());
 
-    res.t_gen = tg.sec();
-    res.t2 = tiers->stats();
+    finish_decode();
     return res;
 }
 
