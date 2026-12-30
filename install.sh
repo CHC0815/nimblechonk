@@ -252,10 +252,14 @@ for hdr in png.h jpeglib.h webp/decode.h; do
   fi
 done
 
-if grep -qw avx512f /proc/cpuinfo 2>/dev/null; then
-  echo "  [ok] CPU AVX-512F detected"
+if grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null; then
+  echo "  [ok] CPU AVX-512 detected"
+elif grep -qw avx_vnni /proc/cpuinfo 2>/dev/null; then
+  echo "  [ok] CPU AVX-VNNI detected"
+elif grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+  echo "  [ok] CPU AVX2 detected"
 else
-  echo "  [warn] AVX-512F not detected — CPU experts will fall back to AVX2/scalar."
+  echo "  [warn] AVX2 not detected — NimbleChonk needs an x86-64-v3 processor (AVX2, FMA, BMI2)."
 fi
 
 if [[ -e /usr/lib/x86_64-linux-gnu/libcuda.so.1 || -e /usr/lib/libcuda.so.1 || -e /usr/lib64/libcuda.so.1 ]]; then

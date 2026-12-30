@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh 
 
 ## What & Why NimbleChonk
 
-**NimbleChonk** (`v1.2.1`) is a native Linux **C++20 / CUDA / AVX-512 / `io_uring`** inference engine and OpenAI-compatible server built to run full native **MXFP4 Mistral 5 Nano (95B-A7B)** at workstation speeds on a **single 16 GB consumer GPU + 30–32 GB RAM**.
+**NimbleChonk** (`v1.2.1`) is a native Linux **C++20 / CUDA / AVX-512 / `io_uring`** inference engine and OpenAI-compatible server (with AVX-VNNI and AVX2 kernels for CPUs without AVX-512) built to run full native **MXFP4 Mistral 5 Nano (95B-A7B)** at workstation speeds on a **single 16 GB consumer GPU + 30–32 GB RAM**.
 
 Standard `mmap` CPU/GPU offload engines thrash the Linux page cache, requantize MoE experts down to 2–3 bits (hurting squared-ReLU quality), stall for 30–60+ seconds re-prefilling agentic coding contexts, and drop GPU experts whenever you attach an image. NimbleChonk solves all four:
 
@@ -48,6 +48,8 @@ Hardware: **RTX 5070 Ti 16 GB** (`sm_120`, CUDA 13.5), **Ryzen 9 9900X** (12C/24
 | **Opt-in DFlash2 B=4** (`--dflash`) | Native MXFP4 + Q4 drafter (`0.91 ms/round`) | **145.3 tok/s** | `2.11×` vs v0 drafter | `cos=0.999997` parity |
 | *Standard `mmap` CPU/GPU Offload* (16 GB VRAM) | 2–3 bit requantized GGUF | *~5–35 tok/s* | Page-cache thrash | Squared-ReLU quality loss |
 
+**CPU without AVX-512:** RTX 5070 Ti 16 GB (about 4 GiB in use by the desktop), **Core i7-14700** (8P+12E, AVX-VNNI), 64 GB DDR5 — Mistral 5 Nano 95B-A7B Base, full native MXFP4, default configuration, `nimblechonk bench --tokens 256 --repeat 11`: **183 tok/s** warm decode (median of passes 5–11; first pass 139 tok/s), **2,793 tok/s** prefill @ 28K, no SSD misses. Plain AVX2 (`NC_CPU_KERNEL=avx2`) decodes within 1% of AVX-VNNI: both are limited by memory bandwidth.
+
 > **Quantization note:** Default config quantizes only GDP `wqkvg` with RHT-128 Blackwell NVFP4 (`wo` kept MXFP8), achieving **100.00% (`256/256`) Top-1 match** and **`0.00034` median KLD** vs BF16 while freeing ~850 MiB VRAM. All 14,336 routed MoE experts remain full native MXFP4 and `lm_head` remains certified exact BF16 (`head2`).
 
 ---
@@ -63,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh 
 curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh | bash -s -- --models heretic --active heretic --setup-pi
 ```
 
-**Prerequisites:** `g++`, `cmake`, `ninja`, `python3`, `git`, `liburing`, `libpng`, `libjpeg`, `libwebp`, and the NVIDIA driver (`libcuda.so.1`):
+**Prerequisites:** an x86-64-v3 CPU (AVX2; AVX-VNNI and AVX-512 are used when present, `NC_CPU_KERNEL=auto|avx512|avxvnni|avx2` overrides), `g++` 11+, `cmake`, `ninja`, `python3`, `git`, `liburing`, `libpng`, `libjpeg`, `libwebp`, and the NVIDIA driver (`libcuda.so.1`):
 - **Arch:** `sudo pacman -S base-devel cmake ninja git liburing libpng libjpeg-turbo libwebp`
 - **Ubuntu/Debian:** `sudo apt install build-essential cmake ninja-build git liburing-dev libpng-dev libjpeg-dev libwebp-dev`
 - **Fedora:** `sudo dnf install gcc-c++ cmake ninja-build git liburing-devel libpng-devel libjpeg-turbo-devel libwebp-devel`
